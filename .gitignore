@@ -1,0 +1,15 @@
+# Branch ESP32-IDE: hanya AGV-Firmware (kode ESP32, Arduino IDE)
+/*
+!/.gitignore
+!/README.md
+!/AGV-Firmware/
+
+# Data rahasia: password WiFi & OTA (contoh ada di AGV-Firmware/secrets.example.h)
+secrets.h
+.env
+.env.*
+
+# Hasil build Arduino
+build/
+*.bin
+*.elf
