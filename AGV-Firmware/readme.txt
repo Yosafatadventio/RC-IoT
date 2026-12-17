@@ -35,7 +35,8 @@ Urutan kerja (uji di mobil tiap tahap sebelum lanjut):
   Tahap 1  HC-SR04: rem darurat + menghindar      -> kode SUDAH ADA
   Tahap 2  Encoder: odometri + mode waypoint      -> kode SUDAH ADA, wajib kalibrasi
   Tahap 3  (opsional) scan peta dengan HC-SR04    -> belum dikerjakan
-  Web      Dashboard (branch main) belum diubah   -> lihat bagian 6
+  Web      Dashboard: kartu sensor jarak + halaman Waypoint -> branch
+           Web-Tambahan-HCSR04 (dari main), lihat bagian 6
 
 ------------------------------------------------------------------------------
 2. WIRING (sesuai skematik KiCad "mini AGV (RC)")
@@ -109,7 +110,9 @@ Mode otomatis (fungsi autoStep):
   - Hitung arah ke waypoint aktif. Meleset > 20 derajat -> belok (L/R),
     selain itu maju (F). Jarak < 10 cm -> lanjut waypoint berikutnya.
   - Perintah F dari mode otomatis tetap lewat avoidFilter -> rem & menghindar
-    tetap jalan. Setelah menghindar, arah ke waypoint dihitung ulang otomatis.
+    tetap jalan. Selama menghindar, mode otomatis hanya memberi MAJU (belokan
+    diatur penghindar). Setelah lolos, mobil lurus dulu 1 s (AVOID_BYPASS_MS)
+    baru kembali ke arah waypoint, supaya tidak bolak-balik di depan halangan.
   - Mode otomatis BATAL kalau: user menekan tombol arah di web, power OFF,
     WiFi/MQTT putus, atau semua waypoint selesai.
   - Jarak antar waypoint sebaiknya >= 30 cm (jari-jari belok ±10 cm).
@@ -155,17 +158,21 @@ LCD baris 2 menampilkan: REM DARURAT / MENGHINDAR KIRI / MENGHINDAR KANAN /
 JALAN BUNTU / SENSOR JARAK ERR. Baris 1 "STATUS: ON AUTO" saat mode otomatis.
 
 ------------------------------------------------------------------------------
-6. YANG MASIH HARUS DIKERJAKAN DI WEB (AGV-Dashboard, branch main)
+6. PERUBAHAN WEB (AGV-Dashboard, branch Web-Tambahan-HCSR04 dari main)
 ------------------------------------------------------------------------------
+  Sudah dikerjakan (daftar di bawah = file yang diubah), diuji di Mode simulasi:
+
   - src/config.ts      : tambah topik avoid, auto, waypoints.
   - src/lib/types.ts + carStore.ts : baca field dist, avoid, pose, auto, wp.
-  - Dashboard          : tampilkan jarak + status avoid, tombol avoid ON/OFF.
-  - Halaman baru       : peta grid (mis. 3x3 m), klik untuk menambah waypoint,
-                         kirim ke cmd/waypoints, tombol START/STOP/RESET,
-                         gambar posisi mobil dari pose.
-  - simulator.ts       : (opsional) ikut mensimulasikan field baru.
-  Firmware tetap bisa dicoba tanpa web baru, pakai MQTT client
-  (mis. MQTTX ke broker.emqx.io).
+  - pages/Dashboard.tsx: kartu "Sensor jarak" (jarak, status, tombol avoid ON/OFF).
+  - pages/WaypointPage.tsx (baru, menu "Waypoint", #/waypoint): peta grid 3x3 m,
+                         klik untuk menambah waypoint, START/STOP/Reset posisi,
+                         posisi + jejak mobil dari pose, sorot HC-SR04.
+  - lib/simulator.ts   : logika avoid + waypoint + odometri sama dengan firmware.
+  - App.tsx, Sidebar.tsx, lib/lcd.ts, styles.css : menu, label, tampilan.
+  - Mode simulasi punya ruangan virtual 3x3 m + 2 kotak halangan, jadi rem,
+    menghindar, dan waypoint bisa dicoba tanpa mobil.
+  Firmware juga bisa dicoba tanpa web, pakai MQTT client (mis. MQTTX ke broker.emqx.io).
 
 ------------------------------------------------------------------------------
 7. LANGKAH UJI (roda diangkat dulu untuk langkah a-c)
@@ -190,7 +197,7 @@ JALAN BUNTU / SENSOR JARAK ERR. Baris 1 "STATUS: ON AUTO" saat mode otomatis.
  DIFF TERHADAP BRANCH ESP32-IDE (referensi kode yang ditambah/diubah)
 ==============================================================================
 diff --git a/AGV-Firmware/AGV-Firmware.ino b/AGV-Firmware/AGV-Firmware.ino
-index e93b275..8e6226c 100644
+index e93b275..ca365ad 100644
 --- a/AGV-Firmware/AGV-Firmware.ino
 +++ b/AGV-Firmware/AGV-Firmware.ino
 @@ -34,6 +34,9 @@
@@ -274,7 +281,7 @@ index e93b275..8e6226c 100644
    if (move == STOP) return;
    move = STOP;
    pid[KIRI].reset(0);
-@@ -349,6 +359,210 @@ void checkEncoder(int s, uint32_t nowMs) {
+@@ -349,6 +359,216 @@ void checkEncoder(int s, uint32_t nowMs) {
    }
  }
  
@@ -352,6 +359,7 @@ index e93b275..8e6226c 100644
 +AvoidState avoidState = AV_OFF;
 +bool braking = false;
 +uint32_t avoidSinceMs = 0;
++uint32_t bypassUntilMs = 0; // mode otomatis: lurus dulu sampai waktu ini setelah lolos halangan
 +
 +const MoveDef* avoidFilter(const MoveDef* m, uint32_t nowMs) {
 +  AvoidState prev = avoidState;
@@ -380,6 +388,7 @@ index e93b275..8e6226c 100644
 +    bool avoiding = avoidState == AV_LEFT || avoidState == AV_RIGHT || avoidState == AV_STUCK;
 +    bool blocked = avoiding ? d <= AVOID_CLEAR_CM : d < AVOID_TURN_CM; // hysteresis
 +    if (!blocked) {
++      if (avoiding) bypassUntilMs = nowMs + AVOID_BYPASS_MS;
 +      avoidState = AV_OK;
 +    } else if (!avoiding) {
 +      avoidState = AV_LEFT;
@@ -452,6 +461,10 @@ index e93b275..8e6226c 100644
 +  while (wpIndex < wpCount) {
 +    float dx = wps[wpIndex].x - pose.x, dy = wps[wpIndex].y - pose.y;
 +    if (hypotf(dx, dy) >= WP_REACHED_CM) {
++      // Sedang/baru saja menghindar: maju terus, belokan diatur avoidFilter()
++      if (avoidState == AV_LEFT || avoidState == AV_RIGHT || avoidState == AV_STUCK ||
++          (int32_t)(millis() - bypassUntilMs) < 0)
++        return MOVE_F;
 +      float err = wrapPi(atan2f(dy, dx) - pose.th);
 +      float tol = WP_HEADING_TOL_DEG * DEG_TO_RAD;
 +      return err > tol ? MOVE_L : err < -tol ? MOVE_R : MOVE_F;
@@ -485,7 +498,7 @@ index e93b275..8e6226c 100644
  // ============================================================================
  //  Tes per motor: putar SATU motor maju selama TEST_MS untuk mencari posisinya
  // ============================================================================
-@@ -392,6 +606,12 @@ void controlStep() {
+@@ -392,6 +612,12 @@ void controlStep() {
  
    enc[KIRI].update(nowUs);
    enc[KANAN].update(nowUs);
@@ -498,7 +511,7 @@ index e93b275..8e6226c 100644
  
    // Pengaman: web mengirim ulang perintah gerak tiap 200 ms selama tombol ditahan
    if (move != STOP && millis() - lastMoveMs > MOVE_TIMEOUT_MS) {
-@@ -399,8 +619,15 @@ void controlStep() {
+@@ -399,8 +625,15 @@ void controlStep() {
      setMove(STOP);
    }
  
@@ -515,7 +528,7 @@ index e93b275..8e6226c 100644
    for (int s = KIRI; s <= KANAN; s++) {
      checkEncoder(s, nowMs);
      if (watch[s].fault) pid[s].openLoop(targetRpm(s));
-@@ -414,7 +641,7 @@ void controlStep() {
+@@ -414,7 +647,7 @@ void controlStep() {
      for (auto& m : motors) pwmWrite(m.pwm, m.ch, 0);
    } else {
      setStandby(true);
@@ -524,7 +537,7 @@ index e93b275..8e6226c 100644
    }
  
  #if SERIAL_PLOTTER
-@@ -455,7 +682,32 @@ void onMqttMessage(char* topic, byte* payload, unsigned int len) {
+@@ -455,7 +688,32 @@ void onMqttMessage(char* topic, byte* payload, unsigned int len) {
      for (unsigned int i = 0, n = 0; i < len && n < 2; i++)
        if (isalpha((unsigned char)msg[i])) cmd[n++] = toupper((unsigned char)msg[i]);
      const MoveDef* m = findMove(cmd);
@@ -557,7 +570,7 @@ index e93b275..8e6226c 100644
    } else if (strcmp(topic, T_TEST) == 0) {
      const char* p = strpbrk(msg, "1234");
      if (p) startMotorTest(*p - '1');
-@@ -482,12 +734,14 @@ void onMqttMessage(char* topic, byte* payload, unsigned int len) {
+@@ -482,12 +740,14 @@ void onMqttMessage(char* topic, byte* payload, unsigned int len) {
  void publishTelemetry() {
    if (!mqtt.connected()) return;
    float sp = targetRpm();
@@ -576,7 +589,7 @@ index e93b275..8e6226c 100644
    mqtt.publish(T_TELEMETRY, buf);
  }
  
-@@ -573,13 +827,14 @@ void setupLcd() {
+@@ -573,13 +833,14 @@ void setupLcd() {
  void updateLcd() {
    char l[2][17];
    char tmp[24];
@@ -593,7 +606,7 @@ index e93b275..8e6226c 100644
      snprintf(tmp, sizeof(tmp), "GERAK: %s", name);
      fit16(l[1], strlen(tmp) <= 16 ? tmp : name);
    }
-@@ -705,6 +960,11 @@ void setup() {
+@@ -705,6 +966,11 @@ void setup() {
    attachInterrupt(digitalPinToInterrupt(PIN_ENC_KIRI), isrKiri, RISING);
    attachInterrupt(digitalPinToInterrupt(PIN_ENC_KANAN), isrKanan, RISING);
  
@@ -606,10 +619,10 @@ index e93b275..8e6226c 100644
    if (lcd) {
      lcd->setCursor(0, 0);
 diff --git a/AGV-Firmware/config.h b/AGV-Firmware/config.h
-index bcdbefe..4640f33 100644
+index bcdbefe..5a249c4 100644
 --- a/AGV-Firmware/config.h
 +++ b/AGV-Firmware/config.h
-@@ -118,3 +118,37 @@
+@@ -118,3 +118,39 @@
  
  // 1 = cetak "sp kiri kanan" tiap 20 ms untuk Serial Plotter Arduino IDE
  #define SERIAL_PLOTTER 0
@@ -633,6 +646,8 @@ index bcdbefe..4640f33 100644
 +#define AVOID_CLEAR_CM 70           // > ini: jalan dianggap kosong, kembali lurus
 +#define AVOID_SWITCH_MS 1500        // sudah belok kiri selama ini tapi belum kosong -> coba belok kanan
 +#define AVOID_GIVEUP_MS 3000        // sudah belok kanan selama ini tapi belum kosong -> berhenti (BUNTU)
++#define AVOID_BYPASS_MS 1000        // mode otomatis: setelah lolos halangan, lurus dulu selama ini
++                                    // baru kembali ke arah waypoint (supaya tidak bolak-balik di depan halangan)
 +
 +// ─── Odometri (posisi dari encoder) & mode otomatis waypoint ────────────────
 +// BELUM DIUJI DI MOBIL. Wajib kalibrasi dua angka ini (lihat readme):

@@ -138,6 +138,8 @@
 #define AVOID_CLEAR_CM 70           // > ini: jalan dianggap kosong, kembali lurus
 #define AVOID_SWITCH_MS 1500        // sudah belok kiri selama ini tapi belum kosong -> coba belok kanan
 #define AVOID_GIVEUP_MS 3000        // sudah belok kanan selama ini tapi belum kosong -> berhenti (BUNTU)
+#define AVOID_BYPASS_MS 1000        // mode otomatis: setelah lolos halangan, lurus dulu selama ini
+                                    // baru kembali ke arah waypoint (supaya tidak bolak-balik di depan halangan)
 
 // ─── Odometri (posisi dari encoder) & mode otomatis waypoint ────────────────
 // BELUM DIUJI DI MOBIL. Wajib kalibrasi dua angka ini (lihat readme):

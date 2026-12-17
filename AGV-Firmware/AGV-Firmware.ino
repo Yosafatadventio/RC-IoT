@@ -433,6 +433,7 @@ bool avoidOn = AVOID_DEFAULT_ON;
 AvoidState avoidState = AV_OFF;
 bool braking = false;
 uint32_t avoidSinceMs = 0;
+uint32_t bypassUntilMs = 0; // mode otomatis: lurus dulu sampai waktu ini setelah lolos halangan
 
 const MoveDef* avoidFilter(const MoveDef* m, uint32_t nowMs) {
   AvoidState prev = avoidState;
@@ -461,6 +462,7 @@ const MoveDef* avoidFilter(const MoveDef* m, uint32_t nowMs) {
     bool avoiding = avoidState == AV_LEFT || avoidState == AV_RIGHT || avoidState == AV_STUCK;
     bool blocked = avoiding ? d <= AVOID_CLEAR_CM : d < AVOID_TURN_CM; // hysteresis
     if (!blocked) {
+      if (avoiding) bypassUntilMs = nowMs + AVOID_BYPASS_MS;
       avoidState = AV_OK;
     } else if (!avoiding) {
       avoidState = AV_LEFT;
@@ -533,6 +535,10 @@ const MoveDef* autoStep() {
   while (wpIndex < wpCount) {
     float dx = wps[wpIndex].x - pose.x, dy = wps[wpIndex].y - pose.y;
     if (hypotf(dx, dy) >= WP_REACHED_CM) {
+      // Sedang/baru saja menghindar: maju terus, belokan diatur avoidFilter()
+      if (avoidState == AV_LEFT || avoidState == AV_RIGHT || avoidState == AV_STUCK ||
+          (int32_t)(millis() - bypassUntilMs) < 0)
+        return MOVE_F;
       float err = wrapPi(atan2f(dy, dx) - pose.th);
       float tol = WP_HEADING_TOL_DEG * DEG_TO_RAD;
       return err > tol ? MOVE_L : err < -tol ? MOVE_R : MOVE_F;
