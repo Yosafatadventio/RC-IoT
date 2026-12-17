@@ -16,6 +16,10 @@ export const TOPICS = {
   expCmd: `${TOPIC_PREFIX}/cmd/exp`, //        web → mobil : mode pengujian lama di firmware (tidak dipakai web lagi)
   logCmd: `${TOPIC_PREFIX}/cmd/log`, //        web → mobil : "ON" | "OFF" rekam data mentah
   openloop: `${TOPIC_PREFIX}/cmd/openloop`, // web → mobil : "0".."100" duty % (4 detik) | "OFF"
+  avoid: `${TOPIC_PREFIX}/cmd/avoid`, //       web → mobil : "ON" | "OFF" menghindar halangan HC-SR04 (retained)
+  waypoints: `${TOPIC_PREFIX}/cmd/waypoints`, // web → mobil : "x,y;x,y;..." cm dari posisi start (retained)
+  auto: `${TOPIC_PREFIX}/cmd/auto`, //         web → mobil : "START" | "STOP" | "RESET"
+  calib: `${TOPIC_PREFIX}/cmd/calib`, //       web → mobil : {"wheel":6.5,"track":13} kalibrasi odometri (retained, disimpan di flash)
   telemetry: `${TOPIC_PREFIX}/telemetry`, //   mobil → web : JSON tiap ±100 ms
   lcd: `${TOPIC_PREFIX}/lcd`, //               mobil → web : {"l1":"...","l2":"..."}
   exp: `${TOPIC_PREFIX}/exp`, //               mobil → web : hasil mode pengujian lama (tidak dipakai web lagi)
@@ -63,17 +67,55 @@ export const DEFAULT_GAINS = { kp: 0.8, ki: 6, kd: 0.01 };
 // Sama dengan firmware (config.h) — dipakai simulator supaya perilakunya mirip mobil asli
 export const PWM_RAMP_STEP = 6; //   soft-start: PWM naik maksimal segini tiap 20 ms (hanya sejak mulai dari diam)
 export const PID_D_ALPHA = 0.3; //    filter low-pass bagian D (sama dengan firmware)
-// Belok (sama dengan firmware), persen setpoint — tabel tim:
-//   sharp = tombol kiri/kanan saja (Belok Tajam ±3:1), soft = tombol kombinasi (Belok Sedang ±1,8:1)
+export const REVERSE_SCALE = 0.7; // kecepatan mundur = 70% setpoint
+// Belok (sama dengan firmware), persen setpoint:
+//   Semua belok = Belok Sedang (±1,8:1), semua roda searah (18 Des)
 export const TURN = {
   sharp: { outerPct: 70, innerPct: 17 },
-  soft: { outerPct: 85, innerPct: 48 },
+  soft: { outerPct: 85, innerPct: 40 }, // 18 Des: 48 landai, 33 selip → 40, sama dengan firmware
   innerMinRpm: 50, // roda dalam minimal segini (beban sasis); rasio dijaga dengan menaikkan roda luar
-  leftInnerReduce: -10, // belok kiri: roda dalam 50 → 60 RPM (negatif = ditambah), sama dengan firmware (15 Des)
+  leftInnerReduce: 0, // belok kiri = belok kanan (18 Des), sama dengan firmware
+  speedScale: REVERSE_SCALE, // semua belok: kecepatan dasar = setpoint × ini (TURN_SPEED_SCALE)
+  maxRpm: 150, // TURN_MAX_RPM: batas target sisi mana pun saat belok (motor 5V)
+  spinPct: 70, // SPIN_PCT
+  spinMinRpm: 60, // SPIN_MIN_RPM
 };
-// Gerakan yang memakai Belok Tajam (lainnya: Belok Sedang)
-export const SHARP_TURNS = ["L", "R", "FL", "FR", "BL", "BR"];
-export const REVERSE_SCALE = 0.7; // kecepatan mundur = 70% setpoint
+// Gerakan yang memakai Belok Tajam (lainnya: Belok Sedang) — sekarang tidak ada
+export const SHARP_TURNS: string[] = [];
+// Gerakan putar di tempat (sisi dalam mundur) — sekarang tidak ada, sama dengan firmware
+export const SPIN_TURNS: string[] = [];
+
 
 // ─── Serial Monitor ──────────────────────────────────────────────────────────
 export const LOG_MAX_LINES = 300;
+
+// ─── HC-SR04 & mode waypoint (sama dengan config.h firmware) ─────────────────
+export const AVOID = {
+  brakeCm: 20, //       < ini: rem darurat, semua gerak maju diblokir
+  releaseCm: 30, //     rem dilepas setelah jarak > ini
+  turnCm: 60, //        MAJU lurus & jarak < ini: belok otomatis
+  clearCm: 70, //       jarak > ini: lurus lagi
+  switchMs: 1500, //    belok kiri selama ini belum kosong → belok kanan
+  giveupMs: 3000, //    belok kanan selama ini belum kosong → berhenti (BUNTU)
+  bypassMs: 1000, //    mode otomatis: setelah lolos halangan, lurus dulu selama ini baru kembali ke arah waypoint
+  farCm: 400, //        tidak ada benda
+};
+export const WP_MAX = 10;
+export const WP_REACHED_CM = 10;
+export const WP_HEADING_TOL_DEG = 20;
+/**
+ * Kalibrasi odometri (sama dengan config.h firmware). Nilai yang dipakai mobil dikirim balik di
+ * telemetri "cal"; ini hanya nilai awal & batas wajar (sama dengan calWheelOk / calTrackOk firmware).
+ */
+export const CALIB = {
+  encSlots: 20, //      lubang piringan encoder per putaran roda (ENC_SLOTS)
+  wheelCm: 6.5, //      WHEEL_DIAMETER_CM awal
+  trackCm: 13, //       TRACK_WIDTH_CM awal
+  wheelMin: 2,
+  wheelMax: 20,
+  trackMin: 5,
+  trackMax: 80,
+  minPulses: 20, //     data terlalu sedikit di bawah ini (±20 cm / sedikit belok) → hasil tidak akurat
+};
+/** Area peta di halaman Waypoint (cm). Mobil mulai di (0,0) menghadap ke kanan (+x), +y = kiri mobil. */
+export const MAP = { xMin: -50, xMax: 250, yMin: -150, yMax: 150, gridCm: 50 };

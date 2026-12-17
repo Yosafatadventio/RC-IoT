@@ -4,7 +4,7 @@ export type Key = "F" | "B" | "L" | "R";
 /**
  * Perintah gerak yang dikirim ke mobil (gabungan tombol yang sedang ditahan):
  *   F / B          maju / mundur lurus
- *   L / R          belok tajam ke kiri / kanan
+ *   L / R          belok ke kiri / kanan (Belok Sedang, semua roda searah)
  *   FL FR BL BR    maju kiri, maju kanan, mundur kiri, mundur kanan (serong)
  *   S              berhenti
  */
@@ -33,6 +33,35 @@ export interface Telemetry {
   log?: boolean; //    true = rekam data mentah (cmd/log) ON di mobil
   drop?: number; //    jumlah baris log yang dibuang mobil karena buffer penuh (sejak rekam ON)
   ol?: number; //      duty % uji open-loop yang sedang berjalan, -1 = tidak aktif
+  dist?: number; //    jarak HC-SR04 ke depan (cm), -1 = sensor tidak membalas
+  avoid?: AvoidCode; // status penghindar halangan
+  pose?: Pose; //      posisi dari odometri encoder
+  auto?: boolean; //   true = mode otomatis waypoint berjalan
+  wp?: number[]; //    [index waypoint yang dituju, jumlah waypoint]
+  cal?: Calib; //      kalibrasi odometri yang sedang dipakai mobil
+  odo?: number[]; //   pulsa encoder [kiri, kanan] sejak Reset posisi (untuk kalibrasi)
+  truth?: Pose; //     HANYA simulasi: posisi sebenarnya mobil virtual (pengganti meteran)
+}
+
+/** Kalibrasi odometri: diameter roda efektif & lebar efektif kiri-kanan (cm) */
+export interface Calib {
+  wheel: number;
+  track: number;
+}
+
+/** Status penghindar halangan dari firmware */
+export type AvoidCode = "OFF" | "OK" | "KIRI" | "KANAN" | "REM" | "BUNTU" | "ERR";
+
+/** Posisi mobil: x maju dari start, y ke kiri (cm), th = arah hadap (derajat, kiri = +) */
+export interface Pose {
+  x: number;
+  y: number;
+  th: number;
+}
+
+export interface Point {
+  x: number;
+  y: number;
 }
 
 export type LogType = "info" | "ok" | "cmd" | "enc" | "lcd" | "sim" | "error";
@@ -57,4 +86,6 @@ export interface CarState {
   recording: boolean; //  rekam data mentah sedang berjalan
   recCount: number; //    jumlah baris CSV yang sudah diterima
   sessionName: string; // nama sesi untuk nama file CSV
+  avoidOn: boolean; //    menghindar halangan HC-SR04 aktif
+  waypoints: Point[]; //  titik tujuan mode otomatis (cm)
 }

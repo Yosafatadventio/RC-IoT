@@ -1,4 +1,4 @@
-import type { Dir } from "./types";
+import type { AvoidCode, Dir } from "./types";
 
 export const DIR_NAME: Record<Dir, string> = {
   F: "MAJU",
@@ -22,3 +22,14 @@ export function combineKeys(held: ReadonlySet<string>): Dir {
   if (back) return left ? "BL" : right ? "BR" : "B";
   return left ? "L" : right ? "R" : "S";
 }
+
+/** Status penghindar halangan untuk ditampilkan, beserta warnanya */
+export const AVOID_LABEL: Record<AvoidCode, { text: string; tone: "ok" | "warn" | "bad" | "idle" }> = {
+  OFF: { text: "Nonaktif", tone: "idle" },
+  OK: { text: "Aman", tone: "ok" },
+  KIRI: { text: "Menghindar kiri", tone: "warn" },
+  KANAN: { text: "Menghindar kanan", tone: "warn" },
+  REM: { text: "REM DARURAT", tone: "bad" },
+  BUNTU: { text: "Jalan buntu", tone: "bad" },
+  ERR: { text: "Sensor error", tone: "bad" },
+};

@@ -4,10 +4,11 @@ import { Sidebar, type Page } from "./components/Sidebar";
 import { useKeyboardDrive } from "./hooks/useKeyboardDrive";
 import { Dashboard } from "./pages/Dashboard";
 import { PidPage } from "./pages/PidPage";
+import { WaypointPage } from "./pages/WaypointPage";
 
-// Hanya 2 halaman: Kendali mobil (#/) dan Pengujian & data mentah (#/pid).
+// Halaman: Kendali mobil (#/), Pengujian & data mentah (#/pid), Waypoint (#/waypoint).
 // Link lama (#/tes, #/uji, dll.) diarahkan ke Kendali mobil.
-const HASH: Record<Page, string> = { home: "#/", pid: "#/pid" };
+const HASH: Record<Page, string> = { home: "#/", pid: "#/pid", waypoint: "#/waypoint" };
 const pageFromHash = (): Page => {
   const found = (Object.keys(HASH) as Page[]).find((p) => p !== "home" && HASH[p] === window.location.hash);
   if (!found && window.location.hash && window.location.hash !== HASH.home) {
@@ -19,6 +20,7 @@ const pageFromHash = (): Page => {
 const PAGES: Record<Page, ComponentType> = {
   home: Dashboard,
   pid: PidPage,
+  waypoint: WaypointPage,
 };
 
 export default function App() {

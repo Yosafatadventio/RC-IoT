@@ -2,6 +2,7 @@ import mqtt from "mqtt";
 import {
   BROKER_HOST,
   BROKER_URL,
+  CALIB,
   CAR_TIMEOUT_MS,
   CSV_HEADER,
   DEFAULT_GAINS,
@@ -13,14 +14,25 @@ import {
   MOVE_REPEAT_MS,
   OPENLOOP_MS,
   TOPICS,
+  WP_MAX,
 } from "../config";
 import { combineKeys, DIR_NAME } from "./lcd";
 import { Simulator } from "./simulator";
-import type { CarState, Dir, Gains, Key, LogEntry, LogType, MqttStatus, Telemetry } from "./types";
+import type { AvoidCode, Calib, CarState, Dir, Gains, Key, LogEntry, LogType, MqttStatus, Point, Telemetry } from "./types";
 
 const SETTINGS_KEY = "mini-agv-settings";
 const DIRS: Dir[] = ["F", "B", "L", "R", "FL", "FR", "BL", "BR", "S"];
 const ENC_LOG_INTERVAL_MS = 1000;
+const AVOID_CODES: AvoidCode[] = ["OFF", "OK", "KIRI", "KANAN", "REM", "BUNTU", "ERR"];
+const AVOID_TEXT: Record<AvoidCode, string> = {
+  OFF: "Menghindar halangan OFF",
+  OK: "Jalan aman",
+  KIRI: "Menghindar: belok kiri",
+  KANAN: "Menghindar: belok kanan",
+  REM: "REM DARURAT — benda terlalu dekat",
+  BUNTU: "Jalan buntu — mobil berhenti",
+  ERR: "HC-SR04 tidak membalas — maju diblokir (cek kabel/VCC)",
+};
 
 const num = (v: unknown) => {
   const n = Number(v);
@@ -33,7 +45,31 @@ const numArray = (v: unknown, len: number) => {
 const toDir = (v: unknown): Dir => (DIRS.includes(v as Dir) ? (v as Dir) : "S");
 const toBool = (v: unknown) => v === true || v === 1 || v === "1" || v === "ON";
 
-function loadSettings(): { setpoint: number; gains: Gains; sessionName: string } {
+const toPoints = (v: unknown): Point[] =>
+  (Array.isArray(v) ? v : [])
+    .map((p) => ({ x: Number(p?.x), y: Number(p?.y) }))
+    .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+    .slice(0, WP_MAX);
+
+const DEFAULT_CALIB: Calib = { wheel: CALIB.wheelCm, track: CALIB.trackCm };
+const wheelOk = (v: number) => Number.isFinite(v) && v >= CALIB.wheelMin && v <= CALIB.wheelMax;
+const trackOk = (v: number) => Number.isFinite(v) && v >= CALIB.trackMin && v <= CALIB.trackMax;
+const toCalib = (v: unknown): Calib => {
+  const c = (v ?? {}) as Partial<Calib>;
+  return {
+    wheel: wheelOk(Number(c.wheel)) ? Number(c.wheel) : DEFAULT_CALIB.wheel,
+    track: trackOk(Number(c.track)) ? Number(c.track) : DEFAULT_CALIB.track,
+  };
+};
+
+function loadSettings(): {
+  setpoint: number;
+  gains: Gains;
+  sessionName: string;
+  avoidOn: boolean;
+  waypoints: Point[];
+  simCalib: Calib;
+} {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (raw) {
@@ -42,12 +78,22 @@ function loadSettings(): { setpoint: number; gains: Gains; sessionName: string }
         setpoint: Number(s.setpoint) || DEFAULT_SETPOINT,
         gains: { ...DEFAULT_GAINS, ...s.gains },
         sessionName: typeof s.sessionName === "string" ? s.sessionName : "",
+        avoidOn: s.avoidOn !== false,
+        waypoints: toPoints(s.waypoints),
+        simCalib: toCalib(s.simCalib),
       };
     }
   } catch {
     /* abaikan data rusak */
   }
-  return { setpoint: DEFAULT_SETPOINT, gains: { ...DEFAULT_GAINS }, sessionName: "" };
+  return {
+    setpoint: DEFAULT_SETPOINT,
+    gains: { ...DEFAULT_GAINS },
+    sessionName: "",
+    avoidOn: true,
+    waypoints: [],
+    simCalib: { ...DEFAULT_CALIB },
+  };
 }
 
 /** Nama file aman: huruf, angka, - dan _ saja */
@@ -79,6 +125,9 @@ class CarStore {
   private setpoint: number;
   private gains: Gains;
   private last: Telemetry | null = null;
+  private avoidOn: boolean;
+  private waypoints: Point[];
+  private simCalib: Calib; // kalibrasi mobil virtual (mobil asli menyimpan miliknya sendiri di flash)
 
   private logs: LogEntry[] = [];
   private logId = 0;
@@ -111,6 +160,9 @@ class CarStore {
     this.setpoint = s.setpoint;
     this.gains = s.gains;
     this.sessionName = s.sessionName;
+    this.avoidOn = s.avoidOn;
+    this.waypoints = s.waypoints;
+    this.simCalib = s.simCalib;
     this.commit(false);
     this.client = this.connect();
     this.onlineTimer = window.setInterval(() => this.checkOnline(), 500);
@@ -210,6 +262,88 @@ class CarStore {
     this.commit();
   };
 
+  // ─── HC-SR04 & mode waypoint ───────────────────────────────────────────────
+
+  /** Nyalakan/matikan menghindar halangan (retained: mobil langsung dapat nilainya saat connect) */
+  setAvoid = (on: boolean) => {
+    this.avoidOn = on;
+    this.send(TOPICS.avoid, on ? "ON" : "OFF", true);
+    this.log("cmd", `[CMD] Menghindar halangan ${on ? "ON" : "OFF"}`);
+    this.saveSettings();
+    this.commit();
+  };
+
+  addWaypoint = (p: Point) => {
+    if (this.waypoints.length >= WP_MAX) {
+      this.log("error", `[WP] Maksimal ${WP_MAX} waypoint`);
+      return;
+    }
+    this.setWaypoints([...this.waypoints, { x: Math.round(p.x), y: Math.round(p.y) }]);
+  };
+
+  removeLastWaypoint = () => this.setWaypoints(this.waypoints.slice(0, -1));
+  clearWaypoints = () => this.setWaypoints([]);
+
+  private setWaypoints(list: Point[]) {
+    this.waypoints = list;
+    this.saveSettings();
+    this.commit();
+  }
+
+  /**
+   * Mode otomatis. START mengirim daftar waypoint dulu (retained) lalu "START".
+   * Keduanya QoS 1 supaya urutannya terjaga di broker.
+   */
+  autoCmd = (cmd: "START" | "STOP" | "RESET") => {
+    if (cmd === "START") {
+      if (!this.power) {
+        this.log("error", "[AUTO] Nyalakan mobil dulu (power ON)");
+        return;
+      }
+      if (this.waypoints.length === 0) {
+        this.log("error", "[AUTO] Belum ada waypoint — klik di peta untuk menambah");
+        return;
+      }
+      this.releaseMove();
+      this.send(TOPICS.waypoints, this.waypoints.map((p) => `${p.x},${p.y}`).join(";"), true);
+    }
+    this.sim?.auto(cmd);
+    this.send(TOPICS.auto, cmd, false, 1);
+    this.log("cmd", `[AUTO] ${cmd}`);
+  };
+
+  /**
+   * Kalibrasi odometri. Nilai yang tidak diisi tetap memakai nilai mobil sekarang (telemetri "cal").
+   * Mobil asli: dikirim retained ke cmd/calib, mobil menyimpannya di flash.
+   */
+  setCalib = (c: Partial<Calib>) => {
+    const now = this.last?.cal ?? (this.simulate ? this.simCalib : DEFAULT_CALIB);
+    const next: Calib = {
+      wheel: c.wheel !== undefined && wheelOk(c.wheel) ? Math.round(c.wheel * 100) / 100 : now.wheel,
+      track: c.track !== undefined && trackOk(c.track) ? Math.round(c.track * 10) / 10 : now.track,
+    };
+    if (c.wheel !== undefined && !wheelOk(c.wheel)) {
+      this.log("error", `[CAL] Diameter ${c.wheel.toFixed(2)} cm di luar batas wajar (${CALIB.wheelMin}–${CALIB.wheelMax}) — tidak disimpan`);
+      return;
+    }
+    if (c.track !== undefined && !trackOk(c.track)) {
+      this.log("error", `[CAL] Lebar ${c.track.toFixed(1)} cm di luar batas wajar (${CALIB.trackMin}–${CALIB.trackMax}) — tidak disimpan`);
+      return;
+    }
+    if (this.simulate) {
+      this.simCalib = next;
+      this.sim?.setCalib(next);
+      this.saveSettings();
+    } else {
+      if (!this.client?.connected) {
+        this.log("error", "[CAL] Gagal kirim: MQTT belum terhubung");
+        return;
+      }
+      this.send(TOPICS.calib, JSON.stringify(next), true);
+    }
+    this.log("cmd", `[CAL] Diameter roda ${next.wheel.toFixed(2)} cm, lebar efektif ${next.track.toFixed(1)} cm`);
+  };
+
   setSimulate = (on: boolean) => {
     if (on === this.simulate) return;
     // Matikan dulu mobil di mode lama supaya aman
@@ -225,8 +359,16 @@ class CarStore {
 
     if (on) {
       this.sim = new Simulator(
-        () => ({ power: this.power, dir: this.dir, setpoint: this.setpoint, gains: this.gains }),
+        () => ({
+          power: this.power,
+          dir: this.dir,
+          setpoint: this.setpoint,
+          gains: this.gains,
+          avoidOn: this.avoidOn,
+          waypoints: this.waypoints,
+        }),
         (t) => this.ingest(t),
+        this.simCalib,
       );
       this.sim.start();
       this.log("sim", "[SIM] Mode simulasi aktif — perintah tidak dikirim ke mobil asli");
@@ -374,9 +516,9 @@ class CarStore {
     return client;
   }
 
-  private send(topic: string, payload: string, retain = false) {
+  private send(topic: string, payload: string, retain = false, qos: 0 | 1 = retain ? 1 : 0) {
     if (this.simulate || !this.client?.connected) return;
-    this.client.publish(topic, payload, { qos: retain ? 1 : 0, retain });
+    this.client.publish(topic, payload, { qos, retain });
   }
 
   private onMessage(topic: string, text: string) {
@@ -399,6 +541,13 @@ class CarStore {
           log: d.log === undefined ? undefined : toBool(d.log),
           drop: d.drop === undefined ? undefined : num(d.drop),
           ol: d.ol === undefined ? undefined : num(d.ol),
+          dist: d.dist === undefined ? undefined : num(d.dist),
+          avoid: AVOID_CODES.includes(d.avoid) ? d.avoid : undefined,
+          pose: Array.isArray(d.pose) ? { x: num(d.pose[0]), y: num(d.pose[1]), th: num(d.pose[2]) } : undefined,
+          auto: d.auto === undefined ? undefined : toBool(d.auto),
+          wp: Array.isArray(d.wp) ? numArray(d.wp, 2) : undefined,
+          cal: Array.isArray(d.cal) ? { wheel: num(d.cal[0]), track: num(d.cal[1]) } : undefined,
+          odo: Array.isArray(d.odo) ? numArray(d.odo, 2) : undefined,
         });
       } catch {
         this.log("error", `[ERR] Telemetri bukan JSON valid: ${text.slice(0, 80)}`);
@@ -448,6 +597,20 @@ class CarStore {
     const ol = tel.ol ?? -1;
     if (ol >= 0 && wasOl < 0) this.log("ok", `[OL] Mobil menjalankan open-loop duty ${ol}%`);
     if (ol < 0 && wasOl >= 0) this.log("info", "[OL] Uji open-loop selesai — PID aktif lagi");
+    if (tel.avoid && tel.avoid !== (this.last?.avoid ?? "OK") && tel.avoid !== "OFF") {
+      const where = tel.dist !== undefined && tel.dist >= 0 ? ` (${tel.dist} cm)` : "";
+      const bad = tel.avoid === "REM" || tel.avoid === "BUNTU" || tel.avoid === "ERR";
+      this.log(bad ? "error" : tel.avoid === "OK" ? "ok" : "info", `[AVOID] ${AVOID_TEXT[tel.avoid]}${where}`);
+    }
+    const wasAuto = this.last?.auto ?? false;
+    if (tel.auto && !wasAuto) this.log("ok", "[AUTO] Mode otomatis berjalan");
+    if (!tel.auto && wasAuto) {
+      const [i = 0, n = 0] = tel.wp ?? [];
+      this.log("info", n > 0 && i >= n ? "[AUTO] Semua waypoint selesai" : "[AUTO] Mode otomatis berhenti");
+    }
+    if (tel.auto && tel.wp && this.last?.wp && tel.wp[0] > this.last.wp[0]) {
+      this.log("ok", `[AUTO] Sampai waypoint ${tel.wp[0]} dari ${tel.wp[1]}`);
+    }
     if (this.recording && tel.drop !== undefined && tel.drop > this.recDropSeen) {
       this.log("error", `[REC] Mobil membuang ${tel.drop - this.recDropSeen} baris (buffer penuh / MQTT tersendat)`);
       this.recDropSeen = tel.drop;
@@ -524,6 +687,8 @@ class CarStore {
       recording: this.recording,
       recCount: this.recRows.length,
       sessionName: this.sessionName,
+      avoidOn: this.avoidOn,
+      waypoints: this.waypoints,
     };
     if (notify) this.listeners.forEach((l) => l());
   }
@@ -531,7 +696,14 @@ class CarStore {
   private saveSettings() {
     localStorage.setItem(
       SETTINGS_KEY,
-      JSON.stringify({ setpoint: this.setpoint, gains: this.gains, sessionName: this.sessionName }),
+      JSON.stringify({
+        setpoint: this.setpoint,
+        gains: this.gains,
+        sessionName: this.sessionName,
+        avoidOn: this.avoidOn,
+        waypoints: this.waypoints,
+        simCalib: this.simCalib,
+      }),
     );
   }
 }

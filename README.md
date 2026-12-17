@@ -1,24 +1,15 @@
-# RC-IoT — Mini AGV (Website)
+# RC-IOT — Mini AGV
 
-Dashboard web (React + Vite + TypeScript) untuk mengendalikan Mini AGV berbasis ESP32 lewat MQTT (`broker.emqx.io`):
-kontrol mobil, kembaran LCD 16x2, grafik RPM & tuning PID, serial monitor.
+Mobil RC berbasis ESP32 yang dikendalikan lewat web, terhubung lewat MQTT (`broker.emqx.io`).
 
 | Folder | Isi |
 |---|---|
-| [AGV-Dashboard](AGV-Dashboard) | Website kontrol AGV |
+| [AGV-Dashboard](AGV-Dashboard) | Web (React + Vite): kendali mobil, rekam data mentah ke CSV (closed-loop & open-loop), diagnosa encoder, serial monitor |
+| [AGV-Firmware](AGV-Firmware) | Firmware ESP32 (Arduino IDE): motor, encoder, PID, LCD, MQTT, OTA |
 
-Firmware ESP32 ada di branch [`ESP32-IDE`](../../tree/ESP32-IDE).
 Kontrak topik MQTT antara web dan ESP32 ada di [AGV-Dashboard/README.md](AGV-Dashboard/README.md).
 
-## Menjalankan
+## Password
 
-```bash
-cd AGV-Dashboard
-npm install
-npm run dev
-```
-
-## Data rahasia
-
-Jangan commit file berisi username/password. Simpan di `.env` atau `secrets.h`
-(keduanya sudah ada di `.gitignore`).
+`AGV-Firmware/secrets.h` (WiFi & OTA) tidak ikut ke repo. Salin
+`AGV-Firmware/secrets.example.h` menjadi `secrets.h` lalu isi sebelum upload firmware.

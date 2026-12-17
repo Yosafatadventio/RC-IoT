@@ -1,17 +1,19 @@
-# Branch main: hanya AGV-Dashboard (website)
+# Hanya AGV-Dashboard, AGV-Firmware (dan panduan) yang masuk repo
 /*
 !/.gitignore
 !/README.md
+!/PANDUAN-PENGUJIAN.md
 !/AGV-Dashboard/
+!/AGV-Firmware/
 
-# Dependensi & hasil build
+# Dashboard
 node_modules/
 dist/
 *.local
 /AGV-Dashboard/new/
 
-# Data rahasia (username/password/API key) jangan pernah di-commit
-.env
-.env.*
-!.env.example
+# Firmware: password WiFi & OTA (lihat AGV-Firmware/secrets.example.h)
 secrets.h
+
+# Firmware: hasil compile Arduino
+/AGV-Firmware/build/

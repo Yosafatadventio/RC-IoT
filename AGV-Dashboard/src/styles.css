@@ -1362,3 +1362,177 @@ code {
   color: #475569;
   letter-spacing: 1px;
 }
+
+/* ─── Sensor jarak (HC-SR04) & Waypoint ─────────────────────────────────── */
+.small-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.warn-text {
+  color: var(--warn);
+}
+
+.btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rpm-tile b.avoid-status {
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.6;
+}
+.avoid-status.ok {
+  color: var(--ok);
+}
+.avoid-status.warn {
+  color: var(--warn);
+}
+.avoid-status.bad {
+  color: var(--bad);
+}
+.avoid-status.idle {
+  color: var(--dim);
+}
+
+.pose-tiles {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.wp-list {
+  margin: 0;
+  padding-left: 22px;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.7;
+}
+.wp-list li.done {
+  color: var(--dim);
+  text-decoration: line-through;
+}
+
+.map-card {
+  min-height: 420px;
+}
+
+.map-svg {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  cursor: crosshair;
+}
+
+.map-grid {
+  stroke: var(--border);
+  stroke-width: 0.6;
+}
+.map-axis {
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+.map-obstacle {
+  fill: rgba(248, 113, 113, 0.18);
+  stroke: var(--bad);
+  stroke-width: 1;
+}
+.map-start {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.2;
+}
+.map-label {
+  fill: var(--dim);
+  font-size: 9px;
+}
+.map-trail {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.2;
+  stroke-opacity: 0.6;
+}
+.map-route {
+  fill: none;
+  stroke: var(--warn);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+.map-wp circle {
+  fill: var(--bg);
+  stroke: var(--warn);
+  stroke-width: 1.4;
+}
+.map-wp text {
+  fill: var(--text-strong);
+  font-size: 9px;
+  font-weight: 700;
+  text-anchor: middle;
+}
+.map-wp.next circle {
+  fill: var(--warn);
+}
+.map-wp.next text {
+  fill: #000;
+}
+.map-wp.done circle {
+  stroke: var(--dim);
+}
+.map-wp.done text {
+  fill: var(--dim);
+}
+.map-car {
+  fill: var(--active);
+  stroke: #fff;
+  stroke-width: 1;
+}
+.map-car-nose {
+  fill: #fff;
+}
+.map-beam {
+  stroke: var(--ok);
+  stroke-width: 1.2;
+  stroke-dasharray: 2 2;
+}
+/* Simulasi: posisi SEBENARNYA mobil virtual (posisi hitungan encoder = mobil biru) */
+.map-ghost .map-car {
+  fill: none;
+  stroke: var(--muted);
+  stroke-dasharray: 3 2;
+}
+.map-ghost .map-car-nose {
+  fill: var(--muted);
+}
+
+/* Kalibrasi odometri */
+.calib-steps {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.calib-steps li {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.calib-steps li > .btn.primary {
+  align-self: flex-start;
+}
+.rpm-tile b.calib-pulses {
+  font-size: 17px;
+}
+
+.map-card .card-head {
+  flex-wrap: wrap;
+  white-space: normal;
+}

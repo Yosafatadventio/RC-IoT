@@ -3,9 +3,9 @@ import { carStore, useCar } from "../hooks/useCar";
 import { usePersistentState } from "../hooks/usePersistentState";
 import { startDrag } from "../lib/drag";
 import { ENCODERS } from "../config";
-import { CarIcon, ChevronsLeft, ChevronsRight, FlaskIcon, HomeIcon, PowerIcon } from "./Icons";
+import { CarIcon, ChevronsLeft, ChevronsRight, CompassIcon, FlaskIcon, HomeIcon, PowerIcon } from "./Icons";
 
-export type Page = "home" | "pid";
+export type Page = "home" | "pid" | "waypoint";
 
 const RAIL_W = 80; //  lebar saat ditutup
 const MIN_W = 220;
@@ -155,6 +155,14 @@ export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (p: Page
           active={page === "pid"}
           collapsed={collapsed}
           onClick={() => onNavigate("pid")}
+        />
+        <NavItem
+          icon={<CompassIcon />}
+          label="Waypoint"
+          sub="Mode otomatis (AGV)"
+          active={page === "waypoint"}
+          collapsed={collapsed}
+          onClick={() => onNavigate("waypoint")}
         />
       </nav>
 

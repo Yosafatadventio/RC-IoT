@@ -49,6 +49,13 @@ Prefix topik ada di [src/config.ts](src/config.ts) (`TOPIC_PREFIX`), saat ini `s
 | `…/log` | mobil → web | `123456,120.0,120.0,118.5,121.0,146,154\n…` | Baris CSV `t_ms,sp_kiri,sp_kanan,rpm_kiri,rpm_kanan,pwm_kiri,pwm_kanan`, satu baris per 20 ms, dikirim ±5 baris tiap 100 ms |
 | `…/cmd/openloop` | web → mobil | `0`..`100` / `OFF` | Uji open-loop: semua motor maju PWM = duty·255/100 selama 4 s, PID dilewati. Hanya saat power ON. **Tidak retained.** |
 | `…/cmd/exp`, `…/exp` | — | — | Mode pengujian lama di firmware. Masih ada di firmware, tetapi tidak dipakai web lagi. |
+| `…/cmd/avoid` | web → mobil | `ON` / `OFF` | Menghindar halangan HC-SR04, *retained* |
+| `…/cmd/waypoints` | web → mobil | `100,0;100,50` | Waypoint (cm dari posisi start), *retained*, maks 10 |
+| `…/cmd/auto` | web → mobil | `START` / `STOP` / `RESET` | Mode otomatis waypoint. RESET = posisi & pulsa `odo` kembali 0 |
+| `…/cmd/calib` | web → mobil | `{"wheel":6.5,"track":13}` | Kalibrasi odometri (diameter roda & lebar efektif, cm), *retained*, disimpan di flash ESP32. Dari panel *Kalibrasi odometri* di halaman Waypoint |
+
+Field telemetri untuk HC-SR04 & waypoint: `dist` (cm, −1 = sensor rusak), `avoid`, `pose` `[x, y, sudut°]`, `auto`,
+`wp` `[ke-, jumlah]`, `cal` `[diameter, lebar]` (kalibrasi yang dipakai mobil), `odo` `[pulsa kiri, pulsa kanan]` sejak RESET.
 
 Contoh telemetri:
 

@@ -2,8 +2,8 @@ import { useEffect, useState, type FormEvent } from "react";
 import { ArrowIcon, PowerIcon, WheelIcon } from "../components/Icons";
 import { ENCODERS, MAX_RPM, WHEELS } from "../config";
 import { carStore, useCar } from "../hooks/useCar";
-import { DIR_NAME } from "../lib/lcd";
-import type { Key } from "../lib/types";
+import { AVOID_LABEL, DIR_NAME } from "../lib/lcd";
+import type { Key, Telemetry } from "../lib/types";
 
 const PAD_BUTTONS: { dir: Key; label: string; cls: string; rotate: number }[] = [
   { dir: "F", label: "Maju", cls: "up", rotate: 0 },
@@ -13,7 +13,7 @@ const PAD_BUTTONS: { dir: Key; label: string; cls: string; rotate: number }[] = 
 ];
 
 export function Dashboard() {
-  const { power, dir, setpoint, last, simulate } = useCar();
+  const { power, dir, setpoint, last, simulate, avoidOn } = useCar();
   // Keyboard (panah / WASD) dipasang di App lewat useKeyboardDrive, jadi jalan di semua halaman
 
   // Bergerak = ada tombol arah ditekan di web, atau mobil melaporkan sedang jalan (mis. uji open-loop)
@@ -88,6 +88,7 @@ export function Dashboard() {
         {/* ── Kolom kanan: setpoint, RPM, tes per roda ─────────────── */}
         <aside className="dash-side">
           <SetpointCard setpoint={setpoint} simulate={simulate} />
+          <DistanceCard last={last} avoidOn={avoidOn} />
 
           <section className="glass card">
             <header className="card-head">
@@ -166,5 +167,40 @@ function SetpointCard({ setpoint, simulate }: { setpoint: number; simulate: bool
         </button>
       </div>
     </form>
+  );
+}
+
+/** Jarak HC-SR04 ke depan, status penghindar halangan, dan saklar ON/OFF */
+export function DistanceCard({ last, avoidOn }: { last: Telemetry | null; avoidOn: boolean }) {
+  const dist = last?.dist;
+  const status = AVOID_LABEL[last?.avoid ?? (avoidOn ? "OK" : "OFF")];
+  const noData = last?.dist === undefined;
+  return (
+    <section className="glass card">
+      <header className="card-head">
+        <span>
+          Sensor jarak <span className="muted">· HC-SR04</span>
+        </span>
+        <div className="seg" role="group" aria-label="Menghindar halangan">
+          <button className={avoidOn ? "active" : ""} onClick={() => carStore.setAvoid(true)}>
+            ON
+          </button>
+          <button className={!avoidOn ? "active" : ""} onClick={() => carStore.setAvoid(false)}>
+            OFF
+          </button>
+        </div>
+      </header>
+      <div className="rpm-tiles">
+        <div className="rpm-tile">
+          <small>Jarak depan</small>
+          <b>{noData ? "--" : dist! < 0 ? "ERR" : `${dist} cm`}</b>
+        </div>
+        <div className="rpm-tile">
+          <small>Status</small>
+          <b className={`avoid-status ${noData ? "idle" : status.tone}`}>{noData ? "--" : status.text}</b>
+        </div>
+      </div>
+      {noData && <p className="muted small-note">Belum ada data jarak — firmware HC-SR04 belum terpasang atau mobil offline.</p>}
+    </section>
   );
 }
