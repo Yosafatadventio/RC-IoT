@@ -118,3 +118,37 @@
 
 // 1 = cetak "sp kiri kanan" tiap 20 ms untuk Serial Plotter Arduino IDE
 #define SERIAL_PLOTTER 0
+
+// ─── Sensor jarak HC-SR04 (depan, tengah) ───────────────────────────────────
+// Skematik: VCC +3.3V, TRIG IO5, ECHO IO34.
+// IO34 maksimal 3,3 V. Kalau VCC sensor dipindah ke +5V (HC-SR04 biasa sering tidak
+// stabil di 3,3 V), ECHO WAJIB lewat pembagi tegangan (mis. 1k seri, 2k ke GND).
+#define PIN_US_TRIG 5
+#define PIN_US_ECHO 34          // input-only, tanpa pull-up internal
+#define US_PERIOD_MS 60         // jeda antar pengukuran (anjuran datasheet >= 60 ms)
+#define US_FAR_CM 400           // tidak ada benda / di luar jangkauan = dianggap sejauh ini
+#define US_FAIL_COUNT 5         // sekian kali berturut-turut tanpa echo = sensor dianggap rusak
+
+// ─── Menghindar halangan ────────────────────────────────────────────────────
+// Hanya berlaku untuk gerak MAJU. Mundur tidak pernah diblokir (tidak ada sensor belakang).
+#define AVOID_DEFAULT_ON 1          // 1 = aktif saat menyala; web bisa ubah lewat cmd/avoid
+#define AVOID_BRAKE_CM 20           // < ini: REM DARURAT, semua gerak maju (F, L, R, FL, FR) diblokir
+#define AVOID_BRAKE_RELEASE_CM 30   // rem dilepas setelah jarak > ini (hysteresis, supaya tidak tersendat)
+#define AVOID_TURN_CM 60            // < ini saat MAJU lurus: belok otomatis menghindar
+#define AVOID_CLEAR_CM 70           // > ini: jalan dianggap kosong, kembali lurus
+#define AVOID_SWITCH_MS 1500        // sudah belok kiri selama ini tapi belum kosong -> coba belok kanan
+#define AVOID_GIVEUP_MS 3000        // sudah belok kanan selama ini tapi belum kosong -> berhenti (BUNTU)
+
+// ─── Odometri (posisi dari encoder) & mode otomatis waypoint ────────────────
+// BELUM DIUJI DI MOBIL. Wajib kalibrasi dua angka ini (lihat readme):
+//  - WHEEL_DIAMETER_CM: jalankan maju lurus 100 cm (diukur meteran), baca x di telemetri.
+//      nilai baru = nilai lama * 100 / x_terbaca
+//  - TRACK_WIDTH_CM: tahan KIRI dari web sampai mobil tepat 1 putaran penuh (360 derajat),
+//      baca sudut di telemetri.
+//      nilai baru = nilai lama * sudut_terbaca / 360
+//    (sasis 4 roda selip saat belok, jadi nilai efektifnya biasanya > lebar fisik)
+#define WHEEL_DIAMETER_CM 6.5f
+#define TRACK_WIDTH_CM 13.0f
+#define WP_MAX 10                // jumlah waypoint maksimal
+#define WP_REACHED_CM 10         // jarak ke waypoint < ini = dianggap sampai
+#define WP_HEADING_TOL_DEG 20    // arah meleset > ini = belok dulu, selain itu maju lurus

@@ -34,6 +34,9 @@
 #define T_SETPOINT TOPIC_PREFIX "/cmd/setpoint" // "120"  (retained)
 #define T_PID TOPIC_PREFIX "/cmd/pid"           // {"kp":0.8,"ki":6,"kd":0.01} (retained)
 #define T_TEST TOPIC_PREFIX "/cmd/test"         // "M1".."M4": putar 1 motor maju 2 s (cari posisi roda)
+#define T_AVOID TOPIC_PREFIX "/cmd/avoid"       // "ON" / "OFF": menghindar halangan (HC-SR04)
+#define T_AUTO TOPIC_PREFIX "/cmd/auto"         // "START" / "STOP" / "RESET" (posisi kembali 0,0)
+#define T_WAYPOINTS TOPIC_PREFIX "/cmd/waypoints" // "x,y;x,y;..." dalam cm, dari posisi start
 #define T_TELEMETRY TOPIC_PREFIX "/telemetry"   // ke web tiap 100 ms
 #define T_LCD TOPIC_PREFIX "/lcd"               // isi LCD, saat berubah
 
@@ -233,6 +236,7 @@ Pid pid[2];
 bool powerOn = false;
 uint32_t lastMoveMs = 0;
 float setpoint = DEFAULT_SETPOINT;
+bool autoOn = false; // mode otomatis waypoint sedang berjalan
 
 const MoveDef MOVES[] = {
   {"S", "BERHENTI", 0, 0, false},
@@ -246,18 +250,22 @@ const MoveDef MOVES[] = {
   {"BR", "MUNDUR KANAN", -1, 1, true},
 };
 const MoveDef* const STOP = &MOVES[0];
-const MoveDef* move = STOP;
+const MoveDef* move = STOP;   // perintah dari web (atau dari mode otomatis)
+const MoveDef* active = STOP; // yang benar-benar dijalankan motor, setelah dicek penghindar halangan
 
 const MoveDef* findMove(const char* cmd) {
   for (const auto& m : MOVES)
     if (strcmp(m.cmd, cmd) == 0) return &m;
   return nullptr;
 }
+const MoveDef* const MOVE_F = findMove("F");
+const MoveDef* const MOVE_L = findMove("L");
+const MoveDef* const MOVE_R = findMove("R");
 
 /** Setpoint utama: 0 kalau berhenti / OFF (ini "sp" di telemetri) */
 float targetRpm() {
-  if (!powerOn || move->sign == 0) return 0;
-  return move->sign < 0 ? setpoint * REVERSE_SCALE : setpoint; // mundur lebih pelan
+  if (!powerOn || active->sign == 0) return 0;
+  return active->sign < 0 ? setpoint * REVERSE_SCALE : setpoint; // mundur lebih pelan
 }
 
 /**
@@ -267,15 +275,15 @@ float targetRpm() {
  */
 float targetRpm(int side) {
   float sp = targetRpm();
-  if (sp <= 0 || move->turn == 0) return sp;
-  float outerPct = move->sharp ? TURN_SHARP_OUTER_PCT : TURN_SOFT_OUTER_PCT;
-  float innerPct = move->sharp ? TURN_SHARP_INNER_PCT : TURN_SOFT_INNER_PCT;
+  if (sp <= 0 || active->turn == 0) return sp;
+  float outerPct = active->sharp ? TURN_SHARP_OUTER_PCT : TURN_SOFT_OUTER_PCT;
+  float innerPct = active->sharp ? TURN_SHARP_INNER_PCT : TURN_SOFT_INNER_PCT;
   float inner = max(sp * innerPct / 100.0f, (float)TURN_INNER_MIN_RPM);
   float outer = max(sp * outerPct / 100.0f, inner * outerPct / innerPct);
-  if (move->turn < 0) inner -= TURN_L_INNER_REDUCE; // imbangi motor kiri yang lebih kuat
+  if (active->turn < 0) inner -= TURN_L_INNER_REDUCE; // imbangi motor kiri yang lebih kuat
   inner = min(inner, (float)MAX_RPM);
   outer = min(outer, (float)MAX_RPM);
-  bool innerSide = (move->turn < 0) == (side == KIRI); // belok kiri: dalam = kiri
+  bool innerSide = (active->turn < 0) == (side == KIRI); // belok kiri: dalam = kiri
   return innerSide ? inner : outer;
 }
 
@@ -296,6 +304,7 @@ void setMove(const MoveDef* m) {
 void setPower(bool on) {
   if (on == powerOn) return;
   powerOn = on;
+  autoOn = false;
   move = STOP;
   pid[KIRI].reset(enc[KIRI].rpm);
   pid[KANAN].reset(enc[KANAN].rpm);
@@ -304,6 +313,7 @@ void setPower(bool on) {
 
 /** Berhenti segera (koneksi putus, sebelum reconnect yang bisa memblokir) */
 void emergencyStop(const char* why) {
+  autoOn = false; // mode otomatis tidak boleh jalan tanpa koneksi ke web
   if (move == STOP) return;
   move = STOP;
   pid[KIRI].reset(0);
@@ -350,6 +360,210 @@ void checkEncoder(int s, uint32_t nowMs) {
 }
 
 // ============================================================================
+//  Sensor jarak HC-SR04 (depan)
+//  Tiap US_PERIOD_MS: kirim pulsa 10 us ke TRIG, lalu lebar pulsa ECHO diukur
+//  lewat interrupt (bukan pulseIn(), yang memblokir sampai ±25 ms dan
+//  mengganggu PID 20 ms). Jarak (cm) = lebar pulsa (us) / 58.
+// ============================================================================
+volatile uint32_t usRiseUs = 0, usPulseUs = 0;
+volatile uint8_t usEdge = 0; // 0 = tunggu naik, 1 = tunggu turun, 2 = pulsa selesai
+
+void IRAM_ATTR isrEcho() {
+  uint32_t now = micros();
+  if (usEdge == 0) {
+    usRiseUs = now;
+    usEdge = 1;
+  } else if (usEdge == 1) {
+    usPulseUs = now - usRiseUs;
+    usEdge = 2;
+  }
+}
+
+struct Sonar {
+  int cm = -1;           // jarak hasil filter; -1 = belum ada data / sensor rusak
+  int hist[3] = {0, 0, 0};
+  uint8_t misses = 0;    // berapa kali berturut-turut tanpa echo
+  uint32_t lastTrigMs = 0;
+} sonar;
+
+/** Median 3 data terakhir: satu pembacaan nyasar tidak langsung memicu rem */
+static int median3(int a, int b, int c) { return max(min(a, b), min(max(a, b), c)); }
+
+void sonarStep(uint32_t nowMs) {
+  if (nowMs - sonar.lastTrigMs < US_PERIOD_MS) return;
+  sonar.lastTrigMs = nowMs;
+
+  // 1. Ambil hasil pengukuran sebelumnya
+  if (usEdge == 2) {
+    int raw = min((int)(usPulseUs / 58), US_FAR_CM);
+    if (sonar.cm < 0) sonar.hist[0] = sonar.hist[1] = sonar.hist[2] = raw; // data pertama
+    sonar.hist[0] = sonar.hist[1];
+    sonar.hist[1] = sonar.hist[2];
+    sonar.hist[2] = raw;
+    sonar.cm = median3(sonar.hist[0], sonar.hist[1], sonar.hist[2]);
+    sonar.misses = 0;
+    usEdge = 3; // sudah dibaca, jangan dipakai dua kali
+  } else if (sonar.misses < 255 && ++sonar.misses == US_FAIL_COUNT) {
+    sonar.cm = -1;
+    Serial.println("[US] HC-SR04 tidak membalas (cek kabel/VCC) -> maju diblokir");
+  }
+
+  // 2. Mulai pengukuran baru. ECHO masih HIGH = pulsa lama belum selesai, lewati dulu.
+  if (digitalRead(PIN_US_ECHO)) return;
+  usEdge = 0;
+  digitalWrite(PIN_US_TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(PIN_US_TRIG, LOW);
+}
+
+// ============================================================================
+//  Menghindar halangan — mengubah perintah web (move) menjadi gerak nyata (active)
+//    jarak < AVOID_BRAKE_CM           : rem darurat, semua gerak maju diblokir
+//    MAJU lurus & jarak < AVOID_TURN_CM: belok kiri otomatis; tidak kosong-kosong
+//                                        dalam AVOID_SWITCH_MS -> belok kanan;
+//                                        masih tidak kosong -> berhenti (BUNTU)
+//  Mundur tidak pernah diblokir. Gerak belok dari user tidak diubah (hanya bisa direm).
+// ============================================================================
+enum AvoidState : uint8_t { AV_OFF, AV_OK, AV_LEFT, AV_RIGHT, AV_BRAKE, AV_STUCK, AV_ERR };
+const char* const AV_CODE[] = {"OFF", "OK", "KIRI", "KANAN", "REM", "BUNTU", "ERR"}; // telemetri
+const char* const AV_LCD[] = {nullptr, nullptr, "MENGHINDAR KIRI", "MENGHINDAR KANAN",
+                              "REM DARURAT", "JALAN BUNTU", "SENSOR JARAK ERR"};
+
+bool avoidOn = AVOID_DEFAULT_ON;
+AvoidState avoidState = AV_OFF;
+bool braking = false;
+uint32_t avoidSinceMs = 0;
+
+const MoveDef* avoidFilter(const MoveDef* m, uint32_t nowMs) {
+  AvoidState prev = avoidState;
+  const MoveDef* out = m;
+  int d = sonar.cm;
+
+  if (d >= 0) {
+    if (d < AVOID_BRAKE_CM) braking = true;
+    else if (d > AVOID_BRAKE_RELEASE_CM) braking = false;
+  }
+
+  if (!avoidOn || !powerOn) {
+    avoidState = avoidOn ? AV_OK : AV_OFF;
+  } else if (d < 0) {
+    avoidState = AV_ERR; // sensor rusak: maju dianggap tidak aman
+    if (m->sign > 0) out = STOP;
+  } else if (m->sign <= 0) {
+    avoidState = braking ? AV_BRAKE : AV_OK; // berhenti / mundur selalu boleh
+  } else if (braking) {
+    avoidState = AV_BRAKE;
+    out = STOP;
+  } else if (m != MOVE_F) {
+    avoidState = AV_OK; // user sedang belok sendiri: biarkan
+  } else {
+    // MAJU lurus: menghindar
+    bool avoiding = avoidState == AV_LEFT || avoidState == AV_RIGHT || avoidState == AV_STUCK;
+    bool blocked = avoiding ? d <= AVOID_CLEAR_CM : d < AVOID_TURN_CM; // hysteresis
+    if (!blocked) {
+      avoidState = AV_OK;
+    } else if (!avoiding) {
+      avoidState = AV_LEFT;
+      avoidSinceMs = nowMs;
+    } else if (avoidState == AV_LEFT && nowMs - avoidSinceMs > AVOID_SWITCH_MS) {
+      avoidState = AV_RIGHT;
+      avoidSinceMs = nowMs;
+    } else if (avoidState == AV_RIGHT && nowMs - avoidSinceMs > AVOID_GIVEUP_MS) {
+      avoidState = AV_STUCK;
+    }
+    out = avoidState == AV_LEFT ? MOVE_L : avoidState == AV_RIGHT ? MOVE_R : avoidState == AV_STUCK ? STOP : m;
+  }
+
+  if (avoidState != prev) Serial.printf("[AVOID] %s (jarak %d cm)\n", AV_CODE[avoidState], d);
+  return out;
+}
+
+// ============================================================================
+//  Odometri — posisi mobil dari encoder (dead reckoning)
+//  x maju dari posisi start, y ke kiri, th = arah hadap (radian, kiri = +).
+//  Encoder LM393 1 kanal tidak tahu arah putar, jadi arah diambil dari perintah
+//  gerak (active->sign). th tidak dibungkus ke ±180 supaya bisa dipakai kalibrasi 360°.
+//  BELUM DIUJI: wajib kalibrasi WHEEL_DIAMETER_CM & TRACK_WIDTH_CM (config.h).
+// ============================================================================
+#define CM_PER_PULSE (PI * WHEEL_DIAMETER_CM / ENC_SLOTS)
+
+struct Pose {
+  float x = 0, y = 0, th = 0;
+} pose;
+uint32_t odoCount[2] = {0, 0};
+int8_t odoSign = 1; // arah terakhir; dipakai saat roda masih meluncur setelah berhenti
+
+void odometryReset() {
+  pose = Pose();
+  odoCount[KIRI] = enc[KIRI].count;
+  odoCount[KANAN] = enc[KANAN].count;
+}
+
+void odometryStep() {
+  if (active->sign != 0) odoSign = active->sign;
+  float d[2];
+  for (int s = KIRI; s <= KANAN; s++) {
+    uint32_t c = enc[s].count;
+    d[s] = (c - odoCount[s]) * CM_PER_PULSE * odoSign;
+    odoCount[s] = c;
+  }
+  float dc = (d[KIRI] + d[KANAN]) / 2;
+  float dth = (d[KANAN] - d[KIRI]) / TRACK_WIDTH_CM;
+  pose.x += dc * cosf(pose.th + dth / 2);
+  pose.y += dc * sinf(pose.th + dth / 2);
+  pose.th += dth;
+}
+
+// ============================================================================
+//  Mode otomatis: menuju waypoint satu per satu
+//  Arah ke waypoint meleset > WP_HEADING_TOL_DEG -> belok (L/R), selain itu maju (F).
+//  Gerak F tetap lewat avoidFilter(), jadi rem darurat & menghindar tetap aktif.
+//  Belok di firmware ini selalu sambil maju (jari-jari ±10 cm), jadi jarak antar
+//  waypoint sebaiknya >= 30 cm.
+// ============================================================================
+struct Waypoint {
+  float x, y;
+} wps[WP_MAX];
+int wpCount = 0, wpIndex = 0;
+
+/** Ubah sudut ke rentang -PI..PI */
+static float wrapPi(float a) { return atan2f(sinf(a), cosf(a)); }
+
+const MoveDef* autoStep() {
+  while (wpIndex < wpCount) {
+    float dx = wps[wpIndex].x - pose.x, dy = wps[wpIndex].y - pose.y;
+    if (hypotf(dx, dy) >= WP_REACHED_CM) {
+      float err = wrapPi(atan2f(dy, dx) - pose.th);
+      float tol = WP_HEADING_TOL_DEG * DEG_TO_RAD;
+      return err > tol ? MOVE_L : err < -tol ? MOVE_R : MOVE_F;
+    }
+    Serial.printf("[AUTO] Sampai waypoint %d (%.0f, %.0f)\n", wpIndex + 1, wps[wpIndex].x, wps[wpIndex].y);
+    wpIndex++;
+  }
+  Serial.println("[AUTO] Semua waypoint selesai");
+  autoOn = false;
+  return STOP;
+}
+
+/** "x,y;x,y;..." (cm) -> daftar waypoint. Mengembalikan jumlah titik. */
+int parseWaypoints(const char* msg) {
+  int n = 0;
+  const char* p = msg;
+  while (n < WP_MAX && *p) {
+    char* end;
+    float x = strtof(p, &end);
+    if (end == p || *end != ',') break;
+    p = end + 1;
+    float y = strtof(p, &end);
+    if (end == p || !isfinite(x) || !isfinite(y)) break;
+    wps[n++] = {x, y};
+    p = end;
+    while (*p == ';' || *p == ' ') p++;
+  }
+  return n;
+}
+
+// ============================================================================
 //  Tes per motor: putar SATU motor maju selama TEST_MS untuk mencari posisinya
 // ============================================================================
 #define TEST_PWM 130
@@ -392,6 +606,12 @@ void controlStep() {
 
   enc[KIRI].update(nowUs);
   enc[KANAN].update(nowUs);
+  uint32_t nowMs = millis();
+  sonarStep(nowMs);
+  odometryStep(); // pakai arah gerak 20 ms terakhir (active sebelum diperbarui)
+
+  // Mode otomatis: perintah gerak datang dari waypoint, bukan dari tombol web
+  if (autoOn && powerOn && testMotor < 0) setMove(autoStep());
 
   // Pengaman: web mengirim ulang perintah gerak tiap 200 ms selama tombol ditahan
   if (move != STOP && millis() - lastMoveMs > MOVE_TIMEOUT_MS) {
@@ -399,8 +619,15 @@ void controlStep() {
     setMove(STOP);
   }
 
+  // Penghindar halangan: perintah (move) -> gerak nyata (active)
+  const MoveDef* next = avoidFilter(move, nowMs);
+  if (next->sign != active->sign) { // mulai / berhenti / ganti arah: PID mulai dari nol
+    pid[KIRI].reset(enc[KIRI].rpm);
+    pid[KANAN].reset(enc[KANAN].rpm);
+  }
+  active = next;
+
   float sp = targetRpm();
-  uint32_t nowMs = millis();
   for (int s = KIRI; s <= KANAN; s++) {
     checkEncoder(s, nowMs);
     if (watch[s].fault) pid[s].openLoop(targetRpm(s));
@@ -414,7 +641,7 @@ void controlStep() {
     for (auto& m : motors) pwmWrite(m.pwm, m.ch, 0);
   } else {
     setStandby(true);
-    for (auto& m : motors) m.drive(move->sign, (int)pid[m.side].out);
+    for (auto& m : motors) m.drive(active->sign, (int)pid[m.side].out);
   }
 
 #if SERIAL_PLOTTER
@@ -455,7 +682,32 @@ void onMqttMessage(char* topic, byte* payload, unsigned int len) {
     for (unsigned int i = 0, n = 0; i < len && n < 2; i++)
       if (isalpha((unsigned char)msg[i])) cmd[n++] = toupper((unsigned char)msg[i]);
     const MoveDef* m = findMove(cmd);
+    if (m && autoOn) {
+      autoOn = false; // user menekan tombol arah: ambil alih dari mode otomatis
+      Serial.println("[AUTO] Dibatalkan, kendali manual");
+    }
     if (m && (powerOn || m == STOP)) setMove(m);
+  } else if (strcmp(topic, T_AVOID) == 0) {
+    avoidOn = strncmp(msg, "ON", 2) == 0 || msg[0] == '1';
+    Serial.printf("[CMD] Menghindar halangan %s\n", avoidOn ? "ON" : "OFF");
+  } else if (strcmp(topic, T_WAYPOINTS) == 0) {
+    wpCount = parseWaypoints(msg);
+    wpIndex = 0;
+    autoOn = false;
+    Serial.printf("[CMD] %d waypoint diterima\n", wpCount);
+  } else if (strcmp(topic, T_AUTO) == 0) {
+    if (strncmp(msg, "START", 5) == 0) {
+      autoOn = powerOn && wpIndex < wpCount;
+      Serial.println(autoOn ? "[AUTO] Mulai" : "[AUTO] Tidak bisa mulai (power OFF / waypoint kosong)");
+    } else {
+      autoOn = false;
+      setMove(STOP);
+      if (strncmp(msg, "RESET", 5) == 0) {
+        odometryReset();
+        wpIndex = 0;
+        Serial.println("[AUTO] Posisi di-reset ke (0, 0)");
+      }
+    }
   } else if (strcmp(topic, T_TEST) == 0) {
     const char* p = strpbrk(msg, "1234");
     if (p) startMotorTest(*p - '1');
@@ -482,12 +734,14 @@ void onMqttMessage(char* topic, byte* payload, unsigned int len) {
 void publishTelemetry() {
   if (!mqtt.connected()) return;
   float sp = targetRpm();
-  char buf[160];
+  char buf[288];
   snprintf(buf, sizeof(buf),
-           "{\"sp\":%.0f,\"rpm\":[%.1f,%.1f],\"pwm\":[%d,%d],\"dir\":\"%s\",\"power\":%d,\"enc\":[%d,%d]}",
+           "{\"sp\":%.0f,\"rpm\":[%.1f,%.1f],\"pwm\":[%d,%d],\"dir\":\"%s\",\"power\":%d,\"enc\":[%d,%d],"
+           "\"dist\":%d,\"avoid\":\"%s\",\"pose\":[%.1f,%.1f,%.1f],\"auto\":%d,\"wp\":[%d,%d]}",
            sp, enc[KIRI].rpm, enc[KANAN].rpm, (int)pid[KIRI].out, (int)pid[KANAN].out,
-           (powerOn ? move->cmd : "S"), powerOn ? 1 : 0, watch[KIRI].fault ? 0 : 1,
-           watch[KANAN].fault ? 0 : 1);
+           (powerOn ? active->cmd : "S"), powerOn ? 1 : 0, watch[KIRI].fault ? 0 : 1,
+           watch[KANAN].fault ? 0 : 1, sonar.cm, AV_CODE[avoidState], pose.x, pose.y,
+           pose.th * RAD_TO_DEG, autoOn ? 1 : 0, wpIndex, wpCount);
   mqtt.publish(T_TELEMETRY, buf);
 }
 
@@ -573,13 +827,14 @@ void setupLcd() {
 void updateLcd() {
   char l[2][17];
   char tmp[24];
-  snprintf(tmp, sizeof(tmp), "STATUS: %s", powerOn ? "ON" : "OFF");
+  snprintf(tmp, sizeof(tmp), "STATUS: %s%s", powerOn ? "ON" : "OFF", autoOn ? " AUTO" : "");
   fit16(l[0], tmp);
   if (!wifiUp) fit16(l[1], "MENYAMBUNG WIFI");
   else if (!mqtt.connected()) fit16(l[1], "MENYAMBUNG MQTT");
+  else if (powerOn && AV_LCD[avoidState]) fit16(l[1], AV_LCD[avoidState]); // REM / MENGHINDAR / ...
   else {
     // "GERAK: MAJU KIRI" pas 16 karakter; yang lebih panjang ditulis tanpa "GERAK: "
-    const char* name = powerOn ? move->name : "-";
+    const char* name = powerOn ? active->name : "-";
     snprintf(tmp, sizeof(tmp), "GERAK: %s", name);
     fit16(l[1], strlen(tmp) <= 16 ? tmp : name);
   }
@@ -704,6 +959,11 @@ void setup() {
   pinMode(PIN_ENC_KANAN, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(PIN_ENC_KIRI), isrKiri, RISING);
   attachInterrupt(digitalPinToInterrupt(PIN_ENC_KANAN), isrKanan, RISING);
+
+  pinMode(PIN_US_TRIG, OUTPUT);
+  digitalWrite(PIN_US_TRIG, LOW);
+  pinMode(PIN_US_ECHO, INPUT); // IO34 tidak punya pull-up internal
+  attachInterrupt(digitalPinToInterrupt(PIN_US_ECHO), isrEcho, CHANGE);
 
   setupLcd();
   if (lcd) {

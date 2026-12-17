@@ -96,3 +96,20 @@ Kalau masih reset, penyebabnya di hardware: pasang kapasitor elko 470–1000 µF
 - Tidak ada perintah gerak selama 0,5 s (tombol dilepas, WiFi/MQTT putus) → mobil berhenti.
 - OFF → STBY kedua driver LOW, semua motor lepas.
 - PWM dibatasi 190/255 karena baterai 2S (7,4–8,4 V) lebih tinggi dari rating motor TT (3–6 V).
+
+## Sensor jarak HC-SR04 (menghindar halangan)
+
+TRIG IO5, ECHO IO34 (maks 3,3 V — kalau VCC sensor 5 V, ECHO wajib lewat pembagi tegangan).
+Hanya berlaku saat **maju**; mundur tidak pernah diblokir.
+
+- Jarak < `AVOID_BRAKE_CM` (20 cm): **rem darurat**, semua gerak maju diblokir (lepas di > 30 cm).
+- Tahan **Maju** dan jarak < `AVOID_TURN_CM` (60 cm): belok kiri otomatis; 1,5 s belum kosong → belok kanan;
+  3 s lagi belum kosong → berhenti (`BUNTU`). Jarak > 70 cm → lurus lagi.
+- Sensor tidak membalas 5× berturut-turut → maju diblokir, telemetri `dist` = -1.
+- `cmd/avoid` `ON`/`OFF` untuk mematikan fitur ini.
+
+## Odometri & mode waypoint (belum diuji di mobil)
+
+Posisi (x, y, sudut) dihitung dari encoder; `cmd/waypoints` `"x,y;x,y"` (cm dari posisi start),
+`cmd/auto` `START`/`STOP`/`RESET`. Wajib kalibrasi `WHEEL_DIAMETER_CM` dan `TRACK_WIDTH_CM`
+(cara di `config.h`). Field telemetri baru: `dist`, `avoid`, `pose`, `auto`, `wp`.
