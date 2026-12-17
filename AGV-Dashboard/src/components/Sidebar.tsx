@@ -2,7 +2,8 @@ import { useState, type PointerEvent, type ReactNode } from "react";
 import { carStore, useCar } from "../hooks/useCar";
 import { usePersistentState } from "../hooks/usePersistentState";
 import { startDrag } from "../lib/drag";
-import { CarIcon, ChartIcon, ChevronsLeft, ChevronsRight, HomeIcon, PowerIcon } from "./Icons";
+import { ENCODERS } from "../config";
+import { CarIcon, ChevronsLeft, ChevronsRight, FlaskIcon, HomeIcon, PowerIcon } from "./Icons";
 
 export type Page = "home" | "pid";
 
@@ -51,7 +52,7 @@ function NavItem({
 }
 
 export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (p: Page) => void }) {
-  const { mqtt, carOnline, simulate, power } = useCar();
+  const { mqtt, carOnline, simulate, power, last } = useCar();
   const [collapsed, setCollapsed] = usePersistentState("agv-sidebar-collapsed", false);
   const [width, setWidth] = usePersistentState("agv-sidebar-width", 260);
   const [dragging, setDragging] = useState(false);
@@ -59,6 +60,18 @@ export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (p: Page
   const [mqttText, mqttTone] = MQTT_TEXT[mqtt];
   const carText = simulate ? "Simulasi" : carOnline ? "Online" : "Offline";
   const carTone = simulate ? "sim" : carOnline ? "ok" : "bad";
+  // Status encoder dari field "enc" di telemetri (false = encoder tidak terbaca, mobil pakai mode tanpa encoder)
+  const encStatus = ENCODERS.map((e, i) => {
+    const ok = last?.encOk?.[i];
+    const [text, tone] = simulate
+      ? ["Simulasi", "sim"]
+      : !carOnline || ok === undefined
+        ? ["—", "idle"]
+        : ok
+          ? ["Terbaca", "ok"]
+          : ["Tidak terbaca", "bad"];
+    return { key: e.key, label: `Encoder ${e.short.toLowerCase()}`, short: `ENC ${e.short.slice(0, 2).toUpperCase()}`, text, tone };
+  });
 
   const onResizeStart = (e: PointerEvent) => {
     const w0 = collapsed ? RAIL_W : width;
@@ -129,16 +142,16 @@ export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (p: Page
       <nav className="sb-nav">
         <NavItem
           icon={<HomeIcon />}
-          label="Dashboard"
-          sub="Kendali gerak mobil"
+          label="Kendali mobil"
+          sub="Gerak, setpoint, tes roda"
           active={page === "home"}
           collapsed={collapsed}
           onClick={() => onNavigate("home")}
         />
         <NavItem
-          icon={collapsed ? <span className="sb-icon-text">PID</span> : <ChartIcon />}
-          label="Grafik PID"
-          sub="Respon & 2 encoder"
+          icon={<FlaskIcon />}
+          label="Pengujian"
+          sub="& data mentah (CSV)"
           active={page === "pid"}
           collapsed={collapsed}
           onClick={() => onNavigate("pid")}
@@ -171,6 +184,19 @@ export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (p: Page
             </>
           )}
         </div>
+        {encStatus.map((e) => (
+          <div className="sb-status" key={e.key} title={`${e.label}: ${e.text}`}>
+            <span className={`status-dot ${e.tone}`} />
+            {collapsed ? (
+              <small>{e.short}</small>
+            ) : (
+              <>
+                <span className="sb-status-key">{e.label}</span>
+                <span className={`sb-status-val ${e.tone}`}>{e.text}</span>
+              </>
+            )}
+          </div>
+        ))}
         <label className="sb-switch" title="Mode simulasi: mobil virtual untuk mencoba web tanpa mobil asli">
           <input type="checkbox" checked={simulate} onChange={(e) => carStore.setSimulate(e.target.checked)} />
           <span className="switch-track">
@@ -178,6 +204,11 @@ export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (p: Page
           </span>
           {collapsed ? <small>SIM</small> : <span>Mode simulasi</span>}
         </label>
+        {simulate && !collapsed && (
+          <p className="sb-sim-warn">
+            Mobil virtual aktif. Perintah tidak dikirim ke mobil, dan datanya jangan dipakai di laporan.
+          </p>
+        )}
       </div>
 
       <div

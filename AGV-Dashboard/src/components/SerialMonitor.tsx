@@ -19,7 +19,7 @@ const LOG_COLOR: Record<LogType, string> = {
 
 /** Serial monitor ala EC-Tracker: klik judul untuk buka/tutup, geser tepi atas untuk ubah tinggi */
 export function SerialMonitor() {
-  const { logs, carOnline, simulate } = useCar();
+  const { logs } = useCar();
   const [open, setOpen] = usePersistentState("agv-serial-open", false);
   const [height, setHeight] = usePersistentState("agv-serial-height", 150);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -47,7 +47,6 @@ export function SerialMonitor() {
 
       <div className="serial-header" onClick={() => setOpen(!open)}>
         <div className="serial-title">
-          {(carOnline || simulate) && <span className="serial-live" />}
           <span>Serial Monitor</span>
         </div>
         <div className="serial-actions">

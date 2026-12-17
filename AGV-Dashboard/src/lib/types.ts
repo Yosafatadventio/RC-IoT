@@ -1,5 +1,3 @@
-import type { EncoderKey } from "../config";
-
 /** Tombol arah di D-pad / keyboard: F = maju, B = mundur, L = kiri, R = kanan */
 export type Key = "F" | "B" | "L" | "R";
 
@@ -13,9 +11,6 @@ export type Key = "F" | "B" | "L" | "R";
 export type Dir = Key | "FL" | "FR" | "BL" | "BR" | "S";
 
 export type MqttStatus = "connecting" | "connected" | "disconnected";
-
-/** Dari mana isi LCD di web berasal */
-export type LcdSource = "car" | "sim" | "none";
 
 export interface Gains {
   kp: number;
@@ -31,13 +26,14 @@ export interface Telemetry {
   dir: Dir;
   power: boolean;
   encOk?: boolean[]; // [kiri, kanan] false = encoder tidak terbaca, mobil pakai mode tanpa encoder
+  sleep?: boolean; //  true = mobil di mode sleep hemat baterai (diam ≥ 10 s)
+  cnt?: number[]; //   total pulsa encoder sejak mobil nyala [kiri, kanan] (diagnosa)
+  pin?: number[]; //   level pin DO encoder sekarang [kiri, kanan] 0/1 (diagnosa)
+  exp?: boolean; //    true = mode pengujian lama (cmd/exp) sedang berjalan
+  log?: boolean; //    true = rekam data mentah (cmd/log) ON di mobil
+  drop?: number; //    jumlah baris log yang dibuang mobil karena buffer penuh (sejak rekam ON)
+  ol?: number; //      duty % uji open-loop yang sedang berjalan, -1 = tidak aktif
 }
-
-/** Satu titik di grafik: waktu, setpoint, dan RPM tiap encoder (kiri, kanan) */
-export type Sample = {
-  time: number; // detik sejak halaman dibuka
-  sp: number;
-} & Record<EncoderKey, number>;
 
 export type LogType = "info" | "ok" | "cmd" | "enc" | "lcd" | "sim" | "error";
 
@@ -57,8 +53,8 @@ export interface CarState {
   setpoint: number;
   gains: Gains;
   last: Telemetry | null;
-  lcd: [string, string];
-  lcdSource: LcdSource;
-  history: Sample[];
   logs: LogEntry[];
+  recording: boolean; //  rekam data mentah sedang berjalan
+  recCount: number; //    jumlah baris CSV yang sudah diterima
+  sessionName: string; // nama sesi untuk nama file CSV
 }

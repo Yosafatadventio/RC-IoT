@@ -3,29 +3,20 @@ import {
   BROKER_HOST,
   BROKER_URL,
   CAR_TIMEOUT_MS,
+  CSV_HEADER,
   DEFAULT_GAINS,
   DEFAULT_SETPOINT,
   ENCODERS,
-  HISTORY_SECONDS,
   LOG_MAX_LINES,
+  LOG_TAIL_MS,
   MAX_RPM,
   MOVE_REPEAT_MS,
+  OPENLOOP_MS,
   TOPICS,
 } from "../config";
-import { combineKeys, DIR_NAME, fit16, lcdLines } from "./lcd";
+import { combineKeys, DIR_NAME } from "./lcd";
 import { Simulator } from "./simulator";
-import type {
-  CarState,
-  Dir,
-  Gains,
-  Key,
-  LcdSource,
-  LogEntry,
-  LogType,
-  MqttStatus,
-  Sample,
-  Telemetry,
-} from "./types";
+import type { CarState, Dir, Gains, Key, LogEntry, LogType, MqttStatus, Telemetry } from "./types";
 
 const SETTINGS_KEY = "mini-agv-settings";
 const DIRS: Dir[] = ["F", "B", "L", "R", "FL", "FR", "BL", "BR", "S"];
@@ -42,7 +33,7 @@ const numArray = (v: unknown, len: number) => {
 const toDir = (v: unknown): Dir => (DIRS.includes(v as Dir) ? (v as Dir) : "S");
 const toBool = (v: unknown) => v === true || v === 1 || v === "1" || v === "ON";
 
-function loadSettings(): { setpoint: number; gains: Gains } {
+function loadSettings(): { setpoint: number; gains: Gains; sessionName: string } {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (raw) {
@@ -50,13 +41,29 @@ function loadSettings(): { setpoint: number; gains: Gains } {
       return {
         setpoint: Number(s.setpoint) || DEFAULT_SETPOINT,
         gains: { ...DEFAULT_GAINS, ...s.gains },
+        sessionName: typeof s.sessionName === "string" ? s.sessionName : "",
       };
     }
   } catch {
     /* abaikan data rusak */
   }
-  return { setpoint: DEFAULT_SETPOINT, gains: { ...DEFAULT_GAINS } };
+  return { setpoint: DEFAULT_SETPOINT, gains: { ...DEFAULT_GAINS }, sessionName: "" };
 }
+
+/** Nama file aman: huruf, angka, - dan _ saja */
+const safeName = (s: string) =>
+  s
+    .trim()
+    .replace(/\s+/g, "-")
+    .replace(/[^A-Za-z0-9._-]/g, "")
+    .slice(0, 40);
+
+/** Angka gain untuk nama file: titik diganti "p" (0.8 → 0p8) supaya Excel/Windows tidak bingung */
+const gainText = (v: number) => String(v).replace(".", "p");
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const stamp = (d: Date) =>
+  `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
 
 /**
  * Satu-satunya tempat yang bicara dengan mobil.
@@ -73,16 +80,21 @@ class CarStore {
   private gains: Gains;
   private last: Telemetry | null = null;
 
-  private buf: Sample[] = [];
   private logs: LogEntry[] = [];
   private logId = 0;
   private lastEncLogAt = 0;
   private lastLcdText = "";
 
-  private readonly t0 = performance.now();
+  // Rekam data mentah (topik /log)
+  private recording = false;
+  private recRows: string[] = [];
+  private recAcceptUntil = 0; //  baris /log diterima sampai waktu ini (Infinity saat rekam)
+  private recStartedAt: Date | null = null;
+  private recGains: Gains | null = null; // Kp/Ki/Kd saat rekam dimulai (untuk nama file)
+  private recDropSeen = 0;
+  private sessionName: string;
+
   private lastTelemetryAt = 0;
-  private lastLcdAt = 0;
-  private carLcd: [string, string] = [fit16(""), fit16("")];
   private powerCmdAt = 0;
 
   private moveTimer: number | undefined;
@@ -98,6 +110,7 @@ class CarStore {
     const s = loadSettings();
     this.setpoint = s.setpoint;
     this.gains = s.gains;
+    this.sessionName = s.sessionName;
     this.commit(false);
     this.client = this.connect();
     this.onlineTimer = window.setInterval(() => this.checkOnline(), 500);
@@ -159,6 +172,17 @@ class CarStore {
     this.commit();
   }
 
+  /**
+   * Tombol tengah D-pad saat mobil bergerak: berhenti total.
+   * Melepas semua tombol arah, mengirim "S", dan menghentikan uji open-loop kalau sedang jalan.
+   */
+  stop = () => {
+    this.held.clear();
+    this.applyMove();
+    this.send(TOPICS.move, "S");
+    if ((this.last?.ol ?? -1) >= 0) this.send(TOPICS.openloop, "OFF");
+  };
+
   /** Tes posisi roda: putar satu motor (1–4) maju selama 2 detik */
   testMotor = (n: number) => {
     if (this.simulate) {
@@ -190,10 +214,11 @@ class CarStore {
     if (on === this.simulate) return;
     // Matikan dulu mobil di mode lama supaya aman
     this.releaseMove();
+    if (this.recording) this.stopRecording();
+    if ((this.last?.ol ?? -1) >= 0) this.stopOpenLoop();
     if (this.power) this.setPower(false);
 
     this.simulate = on;
-    this.buf = [];
     this.last = null;
     this.lastTelemetryAt = 0;
     this.carOnline = on;
@@ -213,9 +238,93 @@ class CarStore {
     this.commit();
   };
 
-  clearHistory = () => {
-    this.buf = [];
+  // ─── Rekam data mentah & uji open-loop (hanya mobil asli) ──────────────────
+
+  /** Tolak perintah pengujian saat Mode simulasi (datanya bukan data mobil asli) */
+  private blockedBySim(what: string) {
+    if (!this.simulate) return false;
+    this.log("sim", `[SIM] ${what} hanya untuk mobil asli — matikan Mode simulasi dulu`);
+    return true;
+  }
+
+  setSessionName = (name: string) => {
+    this.sessionName = name;
+    this.saveSettings();
     this.commit();
+  };
+
+  /** Mulai rekam: mobil mengirim satu baris CSV tiap 20 ms ke topik /log */
+  startRecording = () => {
+    if (this.blockedBySim("Rekam data")) return;
+    if (this.recording) return;
+    if (!this.client?.connected) {
+      this.log("error", "[REC] Gagal mulai rekam: MQTT belum terhubung");
+      return;
+    }
+    if (!this.carOnline) this.log("error", "[REC] Peringatan: mobil offline — belum ada data yang masuk");
+    this.recRows = [];
+    this.recording = true;
+    this.recAcceptUntil = Infinity;
+    this.recStartedAt = new Date();
+    this.recGains = { ...this.gains };
+    this.recDropSeen = 0;
+    this.client.publish(TOPICS.logCmd, "ON", { qos: 1 });
+    this.log("cmd", `[REC] Mulai rekam data mentah${this.sessionName ? ` — sesi "${this.sessionName}"` : ""}`);
+    this.commit();
+  };
+
+  /** Stop rekam. Baris yang masih di jalan (±0,6 s) tetap diterima. */
+  stopRecording = () => {
+    if (!this.recording) return;
+    this.recording = false;
+    this.recAcceptUntil = performance.now() + LOG_TAIL_MS;
+    if (this.client?.connected) this.client.publish(TOPICS.logCmd, "OFF", { qos: 1 });
+    window.setTimeout(() => {
+      this.log("ok", `[REC] Rekam selesai — ${this.recRows.length} baris siap di-download`);
+    }, LOG_TAIL_MS);
+    this.log("cmd", "[REC] Stop rekam");
+    this.commit();
+  };
+
+  /** Simpan hasil rekam sebagai file CSV (baris pertama = header) */
+  downloadCsv = () => {
+    if (this.blockedBySim("Download CSV")) return null;
+    if (this.recRows.length === 0) {
+      this.log("error", "[REC] Belum ada data untuk di-download");
+      return null;
+    }
+    const g = this.recGains ?? this.gains;
+    const session = safeName(this.sessionName) || "sesi";
+    const name = `${session}_Kp${gainText(g.kp)}_Ki${gainText(g.ki)}_Kd${gainText(g.kd)}_${stamp(this.recStartedAt ?? new Date())}.csv`;
+    const text = [CSV_HEADER, ...this.recRows].join("\r\n") + "\r\n";
+    const url = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    this.log("ok", `[REC] CSV tersimpan: ${name} (${this.recRows.length} baris)`);
+    return name;
+  };
+
+  /** Uji open-loop: semua motor maju dengan PWM = duty% × 255 selama 4 detik (PID dimatikan) */
+  runOpenLoop = (duty: number) => {
+    if (this.blockedBySim("Uji open-loop")) return;
+    if (!this.power) {
+      this.log("error", "[OL] Nyalakan mobil dulu (power ON) sebelum uji open-loop");
+      return;
+    }
+    const d = Math.round(Math.min(100, Math.max(0, duty)));
+    this.held.clear();
+    this.applyMove(); // perintah gerak dari web dihentikan dulu
+    this.send(TOPICS.openloop, String(d));
+    this.log("cmd", `[OL] Uji open-loop duty ${d}% (PWM ${Math.round((d * 255) / 100)}) selama ${OPENLOOP_MS / 1000} detik`);
+  };
+
+  stopOpenLoop = () => {
+    if (this.blockedBySim("Uji open-loop")) return;
+    this.send(TOPICS.openloop, "OFF");
+    this.log("cmd", "[OL] Stop uji open-loop");
   };
 
   clearLogs = () => {
@@ -254,7 +363,7 @@ class CarStore {
 
     this.log("info", `[MQTT] Menghubungkan ke ${BROKER_HOST}…`);
     client.on("connect", () => {
-      client.subscribe([TOPICS.telemetry, TOPICS.lcd], { qos: 0 });
+      client.subscribe([TOPICS.telemetry, TOPICS.lcd, TOPICS.log], { qos: 0 });
       setStatus("connected");
     });
     client.on("reconnect", () => setStatus("connecting"));
@@ -283,11 +392,27 @@ class CarStore {
           dir: toDir(d.dir),
           power: toBool(d.power),
           encOk: Array.isArray(d.enc) ? ENCODERS.map((_, i) => d.enc[i] !== 0) : undefined,
+          sleep: d.sleep === undefined ? undefined : toBool(d.sleep),
+          cnt: Array.isArray(d.cnt) ? numArray(d.cnt, ENCODERS.length) : undefined,
+          pin: Array.isArray(d.pin) ? numArray(d.pin, ENCODERS.length) : undefined,
+          exp: d.exp === undefined ? undefined : toBool(d.exp),
+          log: d.log === undefined ? undefined : toBool(d.log),
+          drop: d.drop === undefined ? undefined : num(d.drop),
+          ol: d.ol === undefined ? undefined : num(d.ol),
         });
       } catch {
         this.log("error", `[ERR] Telemetri bukan JSON valid: ${text.slice(0, 80)}`);
       }
+    } else if (topic === TOPICS.log) {
+      // Beberapa baris CSV per pesan; hanya disimpan saat rekam (dan ±0,6 s setelah Stop)
+      if (performance.now() > this.recAcceptUntil) return;
+      for (const line of text.split("\n")) {
+        const row = line.trim();
+        if (/^\d/.test(row)) this.recRows.push(row);
+      }
+      this.scheduleCommit();
     } else if (topic === TOPICS.lcd) {
+      // Isi LCD fisik di mobil, dicatat di Serial Monitor kalau berubah
       let l1 = "";
       let l2 = "";
       try {
@@ -297,9 +422,11 @@ class CarStore {
       } catch {
         [l1 = "", l2 = ""] = text.split("\n");
       }
-      this.carLcd = [fit16(l1), fit16(l2)];
-      this.lastLcdAt = performance.now();
-      this.scheduleCommit();
+      const lcdText = `${l1.trimEnd()} | ${l2.trimEnd()}`;
+      if (lcdText !== this.lastLcdText) {
+        this.lastLcdText = lcdText;
+        this.log("lcd", `[LCD] ${lcdText}`);
+      }
     }
   }
 
@@ -314,6 +441,17 @@ class CarStore {
       if (wasOk && !ok) this.log("error", `[ENC] ${name} TIDAK terbaca — sisi ini pakai mode tanpa encoder (cek kabel encoder)`);
       if (!wasOk && ok) this.log("ok", `[ENC] ${name} terbaca lagi — PID aktif`);
     });
+    const wasSleep = this.last?.sleep ?? false;
+    if (tel.sleep && !wasSleep) this.log("info", "[SLEEP] Mobil diam 10 detik — mode sleep (hemat baterai)");
+    if (!tel.sleep && wasSleep) this.log("ok", "[SLEEP] Mobil bangun");
+    const wasOl = this.last?.ol ?? -1;
+    const ol = tel.ol ?? -1;
+    if (ol >= 0 && wasOl < 0) this.log("ok", `[OL] Mobil menjalankan open-loop duty ${ol}%`);
+    if (ol < 0 && wasOl >= 0) this.log("info", "[OL] Uji open-loop selesai — PID aktif lagi");
+    if (this.recording && tel.drop !== undefined && tel.drop > this.recDropSeen) {
+      this.log("error", `[REC] Mobil membuang ${tel.drop - this.recDropSeen} baris (buffer penuh / MQTT tersendat)`);
+      this.recDropSeen = tel.drop;
+    }
     this.last = tel;
     this.lastTelemetryAt = now;
     if (!this.carOnline && !this.simulate) this.log("ok", "[CAR] Mobil online");
@@ -325,13 +463,6 @@ class CarStore {
       this.log("info", `[CAR] Mobil melaporkan power ${tel.power ? "ON" : "OFF"}`);
       if (!this.power) this.releaseMove();
     }
-
-    const time = (now - this.t0) / 1000;
-    const sample = { time, sp: tel.sp } as Sample;
-    ENCODERS.forEach((e, i) => (sample[e.key] = tel.rpm[i]));
-    this.buf.push(sample);
-    const cutoff = time - HISTORY_SECONDS;
-    while (this.buf.length && this.buf[0].time < cutoff) this.buf.shift();
 
     // Ringkasan encoder ke serial monitor, maksimal 1× per detik dan hanya saat bergerak
     const active = tel.sp > 0 || tel.rpm.some((r) => r > 1);
@@ -369,19 +500,6 @@ class CarStore {
 
   // ─── State untuk React ─────────────────────────────────────────────────────
 
-  private computeLcd(): { lines: [string, string]; source: LcdSource } {
-    if (this.simulate) {
-      return { lines: lcdLines(this.power, this.last?.dir ?? "S"), source: "sim" };
-    }
-    if (!this.carOnline) {
-      return { lines: [fit16("MENUNGGU MOBIL.."), fit16("CEK WIFI & MQTT")], source: "none" };
-    }
-    if (performance.now() - this.lastLcdAt < CAR_TIMEOUT_MS) {
-      return { lines: this.carLcd, source: "car" };
-    }
-    return { lines: lcdLines(this.last?.power ?? false, this.last?.dir ?? "S"), source: "car" };
-  }
-
   /** Telemetri datang ±10×/detik; render ulang dibatasi maksimal tiap 100 ms */
   private scheduleCommit() {
     if (this.commitTimer === undefined && this.state) {
@@ -393,13 +511,6 @@ class CarStore {
     window.clearTimeout(this.commitTimer);
     this.commitTimer = undefined;
 
-    const lcd = this.computeLcd();
-    const lcdText = lcd.lines.map((l) => l.trimEnd()).join(" | ");
-    if (lcd.source !== "none" && lcdText !== this.lastLcdText) {
-      this.logs.push({ id: ++this.logId, time: new Date().toLocaleTimeString("id-ID"), message: `[LCD] ${lcdText}`, type: "lcd" });
-    }
-    this.lastLcdText = lcdText;
-
     this.state = {
       mqtt: this.mqttStatus,
       carOnline: this.carOnline,
@@ -409,16 +520,19 @@ class CarStore {
       setpoint: this.setpoint,
       gains: this.gains,
       last: this.last,
-      lcd: lcd.lines,
-      lcdSource: lcd.source,
-      history: this.buf.slice(),
       logs: this.logs.slice(),
+      recording: this.recording,
+      recCount: this.recRows.length,
+      sessionName: this.sessionName,
     };
     if (notify) this.listeners.forEach((l) => l());
   }
 
   private saveSettings() {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ setpoint: this.setpoint, gains: this.gains }));
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ setpoint: this.setpoint, gains: this.gains, sessionName: this.sessionName }),
+    );
   }
 }
 

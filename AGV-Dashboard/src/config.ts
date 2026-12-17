@@ -13,9 +13,21 @@ export const TOPICS = {
   setpoint: `${TOPIC_PREFIX}/cmd/setpoint`, // web → mobil : "120"  (RPM, retained)
   pid: `${TOPIC_PREFIX}/cmd/pid`, //           web → mobil : {"kp":0.8,"ki":6,"kd":0.01} (retained)
   test: `${TOPIC_PREFIX}/cmd/test`, //         web → mobil : "M1".."M4" putar satu motor maju 2 s
+  expCmd: `${TOPIC_PREFIX}/cmd/exp`, //        web → mobil : mode pengujian lama di firmware (tidak dipakai web lagi)
+  logCmd: `${TOPIC_PREFIX}/cmd/log`, //        web → mobil : "ON" | "OFF" rekam data mentah
+  openloop: `${TOPIC_PREFIX}/cmd/openloop`, // web → mobil : "0".."100" duty % (4 detik) | "OFF"
   telemetry: `${TOPIC_PREFIX}/telemetry`, //   mobil → web : JSON tiap ±100 ms
   lcd: `${TOPIC_PREFIX}/lcd`, //               mobil → web : {"l1":"...","l2":"..."}
+  exp: `${TOPIC_PREFIX}/exp`, //               mobil → web : hasil mode pengujian lama (tidak dipakai web lagi)
+  log: `${TOPIC_PREFIX}/log`, //               mobil → web : baris CSV data mentah (tiap 20 ms, dikirim per 100 ms)
 } as const;
+
+// ─── Rekam data mentah (halaman "Pengujian & data mentah") ─────────────────────
+// Kolom sama persis dengan baris yang dikirim firmware di topik /log
+export const CSV_HEADER = "t_ms,sp_kiri,sp_kanan,rpm_kiri,rpm_kanan,pwm_kiri,pwm_kanan";
+export const LOG_TAIL_MS = 600; //        setelah Stop rekam, sisa baris dari mobil masih diterima selama ini
+export const OPENLOOP_MS = 4000; //       lama uji open-loop (sama dengan OL_MS di firmware)
+export const OPENLOOP_DUTIES = [10, 25, 50, 75, 100]; // pilihan duty cycle (%)
 
 // ─── Encoder ─────────────────────────────────────────────────────────────────
 // Skematik hanya punya 2 encoder LM393: U5 "kiri" (IO35) dan U9 "kanan" (IO19).
@@ -30,6 +42,14 @@ export const ENCODERS = [
 
 export type EncoderKey = (typeof ENCODERS)[number]["key"];
 
+/** Posisi tiap motor (hasil "Tes per roda" 9 Des), dipakai di daftar Tes per roda halaman Kendali mobil */
+export const WHEELS = [
+  { n: 1, pos: "Kanan depan" },
+  { n: 2, pos: "Kanan belakang" },
+  { n: 3, pos: "Kiri depan" },
+  { n: 4, pos: "Kiri belakang" },
+] as const;
+
 // ─── Perilaku kontrol ────────────────────────────────────────────────────────
 export const MOVE_REPEAT_MS = 200; // perintah gerak dikirim ulang selama tombol ditahan
 export const CAR_TIMEOUT_MS = 2000; // mobil dianggap offline kalau telemetri berhenti selama ini
@@ -41,28 +61,19 @@ export const DEFAULT_SETPOINT = 120;
 export const DEFAULT_GAINS = { kp: 0.8, ki: 6, kd: 0.01 };
 
 // Sama dengan firmware (config.h) — dipakai simulator supaya perilakunya mirip mobil asli
-export const PWM_RAMP_STEP = 6; //   soft-start: PWM naik maksimal segini tiap 20 ms
+export const PWM_RAMP_STEP = 6; //   soft-start: PWM naik maksimal segini tiap 20 ms (hanya sejak mulai dari diam)
+export const PID_D_ALPHA = 0.3; //    filter low-pass bagian D (sama dengan firmware)
 // Belok (sama dengan firmware), persen setpoint — tabel tim:
 //   sharp = tombol kiri/kanan saja (Belok Tajam ±3:1), soft = tombol kombinasi (Belok Sedang ±1,8:1)
 export const TURN = {
   sharp: { outerPct: 70, innerPct: 17 },
   soft: { outerPct: 85, innerPct: 48 },
   innerMinRpm: 50, // roda dalam minimal segini (beban sasis); rasio dijaga dengan menaikkan roda luar
-  leftInnerReduce: 8, // belok kiri: roda dalam (kiri) dikurangi lagi, motor kiri lebih kuat
+  leftInnerReduce: -10, // belok kiri: roda dalam 50 → 60 RPM (negatif = ditambah), sama dengan firmware (15 Des)
 };
 // Gerakan yang memakai Belok Tajam (lainnya: Belok Sedang)
 export const SHARP_TURNS = ["L", "R", "FL", "FR", "BL", "BR"];
 export const REVERSE_SCALE = 0.7; // kecepatan mundur = 70% setpoint
 
-// Target kinerja dari proposal tugas besar
-export const TARGETS = {
-  ts: 2, //    settling time ≤ 2 s
-  mp: 15, //   overshoot ≤ 15 %
-  ess: 5, //   steady-state error ≤ 5 %
-  band: 5, //  toleransi kestabilan 5 %
-};
-
-// ─── Grafik & Serial Monitor ─────────────────────────────────────────────────
-export const HISTORY_SECONDS = 60; // data yang disimpan di memori
-export const CHART_WINDOW_S = 15; // lebar jendela grafik yang ditampilkan
+// ─── Serial Monitor ──────────────────────────────────────────────────────────
 export const LOG_MAX_LINES = 300;
